@@ -36,6 +36,7 @@ Wichtig:
 - Authorization Code Flow mit PKCE
 - OAuth-Clients ohne Secret sowie confidential clients mit `client_secret_post` oder `client_secret_basic`
 - Resource-bound Bearer Tokens
+- Upstream OAuth: Routen zu MCP-Servern, die selbst per OAuth geschuetzt sind (z.B. gehostete Dienste), mit eigener Anmeldung je Nutzer und automatischer Token-Erneuerung
 - Account-Portal mit lokalem Benutzer-Store
 - Oeffentliches MCP-Katalog-Dashboard unter `/` und Gateway-Dokumentation unter `/docs`
 - Admin-Dashboard unter `/admin`
@@ -400,6 +401,43 @@ Lehnt ein Upstream die Zugangsdaten des Gateways mit 401 ab, antwortet der Gatew
 Nutzerspezifische Upstream-Bearer haben Vorrang vor dem globalen Route-Bearer. So kann ein gemeinsamer Gateway-OAuth vor mehreren MCPs liegen, waehrend einzelne Upstreams weiterhin ihre eigenen Secrets behalten.
 
 Bei `ghcr.io/czlonkowski/n8n-mcp` ist der interne Container-Port standardmaessig `3000`, nicht `8080`. Die Route sollte deshalb typischerweise `upstream: http://n8n-mcp:3000` und `upstream_mcp_path: /mcp` nutzen. Der n8n-MCP-Container selbst braucht denselben Wert als `AUTH_TOKEN`, den du im Gateway als Upstream Bearer speicherst.
+
+### Upstream OAuth (Anmeldung je Nutzer am Upstream)
+
+Manche MCP-Server sind selbst per OAuth geschuetzt und kennen keinen festen Bearer, zum Beispiel gehostete Dienste wie der Notion-MCP (`https://mcp.notion.com`). Fuer solche Routen wird der Gateway selbst zum OAuth-Client des Upstreams:
+
+```yaml
+routes:
+  - id: notion
+    display_name: Notion
+    path_prefix: /notion
+    upstream: https://mcp.notion.com
+    upstream_mcp_path: /mcp
+    upstream_oauth:
+      enabled: true
+      # scope: ""        # optional, leer = Vorgabe des Dienstes
+      # client_id: ""    # optional, leer = dynamische Registrierung
+```
+
+Ablauf:
+
+- MCP-Clients melden sich wie bei jeder Route nur am Gateway an. Ein Upstream-Token sehen sie nie.
+- Jeder Gateway-Nutzer verbindet einmalig sein eigenes Konto beim Dienst: unter `/account/connections` ("Verbundene Dienste") auf "Verbinden", beim Dienst zustimmen, fertig. Fuegt jemand die Route in einem Client hinzu und ist noch nicht verbunden, haelt der Gateway die Freigabe an, fuehrt erst durch die Anmeldung beim Dienst und danach zurueck zur Freigabe des Clients.
+- Der Gateway findet die Endpunkte selbst (Protected Resource Metadata nach RFC 9728, Authorization Server Metadata nach RFC 8414), registriert sich einmalig dynamisch als oeffentlicher Client (RFC 7591) und nutzt Authorization Code mit PKCE (S256) und `resource` (RFC 8707). Redirect-URI ist `<PUBLIC_BASE_URL>/account/connections/callback`.
+- Access- und Refresh-Token liegen je Nutzer und Route im verschluesselten Auth-Store, nie in `routes.yaml`, in Exporten, Logs oder im Dashboard. Der Gateway erneuert das Access-Token rechtzeitig vor Ablauf, pro Verbindung immer nur einmal gleichzeitig, und speichert das neue Refresh-Token im selben Schritt.
+- Ohne Verbindung beantwortet der Gateway MCP-Anfragen mit `403 upstream_authorization_required` und nennt in `connect_url` die Seite zum Verbinden. Lehnt der Dienst die Erneuerung endgueltig ab (`invalid_grant`, z.B. nach "Trennen" beim Dienst, Passwortwechsel oder Ablauf), loescht der Gateway die Tokens und der Nutzer verbindet neu. Bei einer voruebergehenden Stoerung bleibt die Verbindung erhalten (`502 upstream_token_unavailable`).
+- "Trennen" loescht die Tokens im Gateway und widerruft sie, soweit der Dienst das anbietet (RFC 7009), auch dort. Wird ein Nutzer geloescht oder Upstream OAuth fuer die Route abgeschaltet, verschwinden die Tokens ebenfalls.
+
+Hinweise:
+
+- Nur fuer HTTP-Routen. Upstream-Bearer (auch aus der Secrets-Datei) und `pass_authorization_header` gelten fuer solche Routen nicht; die Kombination mit `pass_authorization_header` wird abgelehnt.
+- An den Upstream gehen weder `X-Forwarded-*`-Header noch Cookies des Aufrufers.
+- Adressen aus den Metadaten des Upstreams muessen HTTPS sein; Klartext-HTTP ist nur auf dem Origin des Upstreams selbst erlaubt (interner Container). Verbindungen zu Loopback-, privaten und Link-Local-Adressen lehnt der Gateway ab, ausser sie gehen an den Host des konfigurierten Upstreams; geprueft wird beim Verbindungsaufbau, also auch fuer Namen, die auf interne Adressen zeigen. Weiterleitungen folgt der Gateway dabei nicht. Laeuft der Gateway hinter einem Forward-Proxy (`HTTPS_PROXY`), loest der Proxy die Namen auf und diese Pruefung greift nicht.
+- Tokens sind an die Upstream-Adresse gebunden, fuer die sie ausgestellt wurden. Zeigt die Route spaeter auf eine andere Adresse, werden sie geloescht statt dorthin gesendet.
+- Bietet der Dienst keine dynamische Registrierung, legst du dort von Hand einen oeffentlichen Client (ohne Secret, mit PKCE) mit der Redirect-URI oben an und traegst dessen ID als `client_id` ein.
+- Die Client-Registrierung haengt an Issuer und Redirect-URI. Aendert sich `MCP_GATEWAY_PUBLIC_BASE_URL`, registriert sich der Gateway neu und alle Nutzer muessen neu verbinden.
+- Der Health-Check hat keinen Nutzer und damit kein Token. Er prueft bei diesen Routen nur, ob Upstream und OAuth-Metadaten erreichbar sind, und zeigt deshalb "Eingeschraenkt pruefbar" statt einer Tool-Zahl.
+- Verbindungen gelten je Gateway-Nutzer. Teilen sich mehrere Personen ein Gateway-Konto, teilen sie auch dessen Verbindung zum Dienst.
 
 ### Upstream Bearer aus einer Secrets-Datei
 

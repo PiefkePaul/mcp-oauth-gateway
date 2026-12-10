@@ -485,6 +485,10 @@ func cloneRoutes(routes []config.Route) []config.Route {
 			DeniedUsers:   append([]string(nil), routes[i].Access.DeniedUsers...),
 			DeniedGroups:  append([]string(nil), routes[i].Access.DeniedGroups...),
 		}
+		if routes[i].UpstreamOAuth != nil {
+			oauth := *routes[i].UpstreamOAuth
+			cloned[i].UpstreamOAuth = &oauth
+		}
 		if routes[i].Deployment != nil {
 			cloned[i].Deployment = &config.RouteDeployment{
 				Type:          routes[i].Deployment.Type,

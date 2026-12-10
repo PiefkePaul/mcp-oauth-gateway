@@ -47,6 +47,23 @@ routes:
     forward_headers:
       Authorization: "Bearer REPLACE_WITH_INTERNAL_CAMOUFOX_AUTH_TOKEN"
 
+  # A hosted MCP server that is OAuth protected itself. Every gateway user
+  # connects their own account once under /account/connections.
+  - id: notion
+    display_name: Notion
+    path_prefix: /notion
+    upstream: https://mcp.notion.com
+    upstream_mcp_path: /mcp
+    scopes_supported:
+      - mcp
+    access:
+      visibility: public
+      mode: restricted
+      allowed_groups:
+        - Notion
+    upstream_oauth:
+      enabled: true
+
   - id: local-stdio
     display_name: Local STDIO MCP
     transport: stdio

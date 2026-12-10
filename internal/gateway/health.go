@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/PiefkePaul/mcp-oauth-gateway/internal/config"
 )
 
 const (
@@ -83,6 +85,12 @@ func (s *Server) checkRoute(ctx context.Context, routeID string) routeHealth {
 	ctx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
 	defer cancel()
 
+	if runtime.Route.UsesUpstreamOAuth() {
+		result := s.checkUpstreamOAuthRoute(ctx, runtime.Route)
+		s.health.set(routeID, result)
+		return result
+	}
+
 	// No identity: the probe uses the route's global upstream bearer only.
 	// Its session is closed right after.
 	caller := newMCPRouteCaller(runtime.Route, runtime.Handler, nil, "")
@@ -100,6 +108,28 @@ func (s *Server) checkRoute(ctx context.Context, routeID string) routeHealth {
 		log.Printf("health check failed route=%s status=%s err=%s", routeID, result.Status, result.Error)
 	}
 	s.health.set(routeID, result)
+	return result
+}
+
+// checkUpstreamOAuthRoute probes a route with upstream OAuth. The check
+// has no user and therefore no token, so it cannot list tools; it verifies
+// that the upstream answers and that its OAuth setup can be discovered.
+func (s *Server) checkUpstreamOAuthRoute(ctx context.Context, route config.Route) routeHealth {
+	s.upstreamOAuth.forgetMetadata(route.ID)
+	start := time.Now()
+	_, err := s.upstreamOAuth.discover(ctx, route)
+	result := routeHealth{CheckedAt: time.Now(), Latency: time.Since(start)}
+	if err != nil {
+		result.Status = healthStatusError
+		result.Error = err.Error()
+		if len(result.Error) > maxHealthErrorLength {
+			result.Error = result.Error[:maxHealthErrorLength] + "…"
+		}
+		log.Printf("health check failed route=%s status=%s err=%s", route.ID, result.Status, result.Error)
+		return result
+	}
+	result.Status = healthStatusWarning
+	result.Error = fmt.Sprintf("upstream OAuth is reachable and discoverable (%d users connected); tools can only be listed with a user's own connection, which the check does not have", s.authManager.RouteUpstreamOAuthUserCount(route.ID))
 	return result
 }
 
