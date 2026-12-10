@@ -432,7 +432,8 @@ Hinweise:
 
 - Nur fuer HTTP-Routen. Upstream-Bearer (auch aus der Secrets-Datei) und `pass_authorization_header` gelten fuer solche Routen nicht; die Kombination mit `pass_authorization_header` wird abgelehnt.
 - An den Upstream gehen weder `X-Forwarded-*`-Header noch Cookies des Aufrufers.
-- Adressen aus den Metadaten des Upstreams muessen HTTPS sein. Klartext-HTTP ist nur auf dem Origin des Upstreams selbst (interner Container) oder auf Loopback erlaubt, Weiterleitungen folgt der Gateway dabei nicht.
+- Adressen aus den Metadaten des Upstreams muessen HTTPS sein; Klartext-HTTP ist nur auf dem Origin des Upstreams selbst erlaubt (interner Container). Verbindungen zu Loopback-, privaten und Link-Local-Adressen lehnt der Gateway ab, ausser sie gehen an den Host des konfigurierten Upstreams; geprueft wird beim Verbindungsaufbau, also auch fuer Namen, die auf interne Adressen zeigen. Weiterleitungen folgt der Gateway dabei nicht. Laeuft der Gateway hinter einem Forward-Proxy (`HTTPS_PROXY`), loest der Proxy die Namen auf und diese Pruefung greift nicht.
+- Tokens sind an die Upstream-Adresse gebunden, fuer die sie ausgestellt wurden. Zeigt die Route spaeter auf eine andere Adresse, werden sie geloescht statt dorthin gesendet.
 - Bietet der Dienst keine dynamische Registrierung, legst du dort von Hand einen oeffentlichen Client (ohne Secret, mit PKCE) mit der Redirect-URI oben an und traegst dessen ID als `client_id` ein.
 - Die Client-Registrierung haengt an Issuer und Redirect-URI. Aendert sich `MCP_GATEWAY_PUBLIC_BASE_URL`, registriert sich der Gateway neu und alle Nutzer muessen neu verbinden.
 - Der Health-Check hat keinen Nutzer und damit kein Token. Er prueft bei diesen Routen nur, ob Upstream und OAuth-Metadaten erreichbar sind, und zeigt deshalb "Eingeschraenkt pruefbar" statt einer Tool-Zahl.

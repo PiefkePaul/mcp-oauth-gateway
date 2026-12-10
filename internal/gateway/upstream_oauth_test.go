@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -126,6 +129,12 @@ func newFakeOAuthUpstream(t *testing.T) *fakeOAuthUpstream {
 			"workspace_name": "Test Workspace",
 		})
 	})
+	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+		// A user who consents right away.
+		target, _ := url.Parse(r.URL.Query().Get("redirect_uri"))
+		target.RawQuery = url.Values{"code": {f.approve(r.URL)}, "state": {r.URL.Query().Get("state")}, "iss": {f.server.URL}}.Encode()
+		http.Redirect(w, r, target.String(), http.StatusFound)
+	})
 	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		f.mu.Lock()
@@ -217,17 +226,29 @@ func browserRequest(server *Server, method, target string, cookies []*http.Cooki
 	return rec
 }
 
+var redirectPageTarget = regexp.MustCompile(`<code[^>]*>([^<]+)</code>`)
+
 // startConnect posts the connect form and returns the upstream
 // authorization request the browser is sent to.
 func startConnect(t *testing.T, server *Server, cookies []*http.Cookie, next string) *url.URL {
 	t.Helper()
 	rec := browserRequest(server, http.MethodPost, upstreamOAuthConnectPath, cookies, url.Values{"route_id": {"notion"}, "next": {next}})
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("connect: %d %s", rec.Code, rec.Body.String())
+	// The form's page carries "form-action 'self'", which browsers apply
+	// to redirects after the post too: the answer must be a page that
+	// navigates by itself, not a 3xx to the upstream.
+	if rec.Code != http.StatusOK || rec.Header().Get("Location") != "" {
+		t.Fatalf("connect: %d location=%q %s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 	}
-	target, err := url.Parse(rec.Header().Get("Location"))
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'unsafe-inline'") {
+		t.Fatalf("the redirect page cannot run its script: %q", csp)
+	}
+	match := redirectPageTarget.FindStringSubmatch(rec.Body.String())
+	if match == nil {
+		t.Fatalf("connect page names no target: %s", rec.Body.String())
+	}
+	target, err := url.Parse(html.UnescapeString(match[1]))
 	if err != nil || !strings.HasSuffix(target.Path, "/authorize") {
-		t.Fatalf("connect redirected to %q", rec.Header().Get("Location"))
+		t.Fatalf("connect leads to %q", match[1])
 	}
 	return target
 }
@@ -518,7 +539,8 @@ func TestAuthorizeStopsForMissingUpstreamConnection(t *testing.T) {
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != authorizeRequest {
 		t.Fatalf("callback: %d location=%q", rec.Code, rec.Header().Get("Location"))
 	}
-	if !server.upstreamOAuth.connected(oauthTestRoute(""), &auth.Identity{UserID: userID}) {
+	route, _ := server.routeByID("notion")
+	if !server.upstreamOAuth.connected(route, &auth.Identity{UserID: userID}) {
 		t.Fatalf("user is not connected after the callback")
 	}
 	// Now the gateway's own authorization takes over.
@@ -545,7 +567,7 @@ func TestCheckUpstreamOAuthURL(t *testing.T) {
 	}{
 		{"https://auth.example.com/token", true},
 		{"http://notion-mcp:8080/token", true},
-		{"http://127.0.0.1:9000/token", true},
+		{"http://127.0.0.1:9000/token", false},
 		{"http://other-internal:8080/token", false},
 		{"http://169.254.169.254/latest", false},
 		{"https://user:pw@auth.example.com/token", false},
@@ -616,5 +638,114 @@ func TestAdminRouteSaveUpstreamOAuth(t *testing.T) {
 	}
 	if _, ok := server.authManager.RouteUpstreamOAuthClient("notion"); ok {
 		t.Fatalf("client registration survived switching upstream oauth off")
+	}
+}
+
+func TestUpstreamOAuthTokensStayWithTheirUpstream(t *testing.T) {
+	server, upstream := newOAuthTestServer(t)
+	userID, _ := connectTestUser(t, server, upstream, "user@example.com")
+
+	// An admin points the route at another host.
+	seen := make(chan string, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case seen <- r.Header.Get("Authorization"):
+		default:
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	defer other.Close()
+	moved := oauthTestRoute(other.URL)
+	if err := config.NormalizeRoute(&moved); err != nil {
+		t.Fatalf("normalize route: %v", err)
+	}
+	if err := server.upsertRoute("notion", moved); err != nil {
+		t.Fatalf("move route: %v", err)
+	}
+
+	if rec := mcpRequestAs(t, server, userID); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 after the upstream changed, got %d: %s", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-seen:
+		t.Fatalf("the new upstream received a request with Authorization %q", got)
+	default:
+	}
+	if _, ok := server.authManager.RouteUserUpstreamOAuth("notion", userID); ok {
+		t.Fatalf("tokens for the old upstream are still stored")
+	}
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	if len(upstream.revoked) != 0 {
+		t.Fatalf("unexpected revocation: %v", upstream.revoked)
+	}
+}
+
+func TestUpstreamOAuthRefreshSurvivesClientHangup(t *testing.T) {
+	server, upstream := newOAuthTestServer(t)
+	userID, _ := connectTestUser(t, server, upstream, "user@example.com")
+	token, _ := server.authManager.RouteUserUpstreamOAuth("notion", userID)
+	token.ExpiresAt = time.Now().Add(-time.Minute).Unix()
+	_ = server.authManager.SetRouteUserUpstreamOAuth("notion", userID, token)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the client is gone before the refresh starts
+	route, _ := server.routeByID("notion")
+	access, err := server.upstreamOAuth.accessToken(ctx, route, &auth.Identity{UserID: userID})
+	if err != nil || access != "at-2" {
+		t.Fatalf("refresh with a cancelled request: %q %v", access, err)
+	}
+	if stored, _ := server.authManager.RouteUserUpstreamOAuth("notion", userID); stored.RefreshToken != "rt-2" {
+		t.Fatalf("the rotated refresh token was not stored: %+v", stored)
+	}
+}
+
+func TestUpstreamOAuthTransportRefusesInternalAddresses(t *testing.T) {
+	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	defer internal.Close()
+	client := &http.Client{Transport: newUpstreamOAuthTransport()}
+
+	get := func(ctx context.Context) error {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, internal.URL, nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	// An address that upstream metadata pointed to: refused.
+	foreign := forRoute(context.Background(), config.Route{Upstream: "https://mcp.example.org"})
+	if err := get(foreign); err == nil || !strings.Contains(err.Error(), "internal address") {
+		t.Fatalf("expected the internal address to be refused, got %v", err)
+	}
+	// The configured upstream itself may be internal.
+	if err := get(forRoute(context.Background(), config.Route{Upstream: internal.URL})); err != nil {
+		t.Fatalf("the configured upstream was refused: %v", err)
+	}
+
+	for address, want := range map[string]bool{"127.0.0.1": true, "10.1.2.3": true, "192.168.178.254": true, "169.254.169.254": true, "100.64.0.1": true, "::1": true, "fd00::1": true, "8.8.8.8": false, "2606:4700::1111": false} {
+		if got := internalAddress(net.ParseIP(address)); got != want {
+			t.Errorf("internalAddress(%s) = %v, want %v", address, got, want)
+		}
+	}
+}
+
+func TestUpstreamOAuthPendingLimitIsPerUser(t *testing.T) {
+	server, _ := newOAuthTestServer(t)
+	_, busy := loginTestUser(t, server, "busy@example.com")
+	_, other := loginTestUser(t, server, "other@example.com")
+
+	first := startConnect(t, server, other, "")
+	for i := 0; i < upstreamOAuthMaxPendingUser*3; i++ {
+		startConnect(t, server, busy, "")
+	}
+	server.upstreamOAuth.mu.Lock()
+	total := len(server.upstreamOAuth.pending)
+	_, otherKept := server.upstreamOAuth.pending[first.Query().Get("state")]
+	server.upstreamOAuth.mu.Unlock()
+	if total != upstreamOAuthMaxPendingUser+1 || !otherKept {
+		t.Fatalf("pending authorizations: total=%d, other user's kept=%v", total, otherKept)
 	}
 }

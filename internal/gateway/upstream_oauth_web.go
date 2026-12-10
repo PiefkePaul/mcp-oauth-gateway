@@ -168,8 +168,9 @@ func (s *Server) handleUpstreamConnect(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, upstreamConnectionsRedirect("unavailable", route.ID), http.StatusSeeOther)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, target, http.StatusSeeOther)
+	// Not a 3xx: the page with the form carries "form-action 'self'", and
+	// browsers apply that to a redirect after the form post as well.
+	auth.RenderBrowserRedirect(w, "Weiter zu "+route.DisplayName, target)
 }
 
 func (s *Server) handleUpstreamDisconnect(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -29,6 +30,10 @@ type UpstreamOAuthToken struct {
 	// Tokens of another registration are useless and treated as absent.
 	Issuer   string `json:"issuer"`
 	ClientID string `json:"client_id"`
+	// Upstream is the MCP endpoint the tokens were obtained for. They are
+	// never sent anywhere else, also not after the route was pointed at
+	// another address.
+	Upstream string `json:"upstream"`
 	// ExpiresAt is the access token's expiry (Unix seconds), 0 if the
 	// upstream did not say.
 	ExpiresAt   int64 `json:"expires_at,omitempty"`
@@ -171,4 +176,13 @@ func (m *Manager) RouteUpstreamOAuthUserCount(routeID string) int {
 // sent to after a form, and "" otherwise.
 func SanitizeNext(next string) string {
 	return sanitizeNext(next)
+}
+
+// RenderBrowserRedirect sends the browser to targetURL with a small page
+// instead of a 3xx answer. The gateway's pages carry the CSP
+// "form-action 'self'", and browsers apply that to redirects that follow a
+// form post too, so a form cannot be answered with a redirect to another
+// site.
+func RenderBrowserRedirect(w http.ResponseWriter, title, targetURL string) {
+	renderRedirectHTML(w, title, targetURL)
 }

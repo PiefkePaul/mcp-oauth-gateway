@@ -14,8 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/PiefkePaul/mcp-oauth-gateway/internal/auth"
@@ -41,6 +43,8 @@ const (
 	upstreamOAuthMetadataTTL    = time.Hour
 	upstreamOAuthPendingTTL     = 10 * time.Minute
 	upstreamOAuthMaxPending     = 500
+	upstreamOAuthMaxPendingUser = 5
+	upstreamOAuthRefreshTimeout = 20 * time.Second
 	upstreamOAuthRefreshMargin  = 5 * time.Minute
 	upstreamOAuthRejectCooldown = time.Minute
 	upstreamOAuthHTTPTimeout    = 15 * time.Second
@@ -123,7 +127,8 @@ func newUpstreamOAuthManager(server *Server) *upstreamOAuthManager {
 	return &upstreamOAuthManager{
 		server: server,
 		httpClient: &http.Client{
-			Timeout: upstreamOAuthHTTPTimeout,
+			Timeout:   upstreamOAuthHTTPTimeout,
+			Transport: newUpstreamOAuthTransport(),
 			// Discovery documents and token answers are read where they
 			// were asked for; a redirect could lead anywhere, also to
 			// hosts inside the gateway's network.
@@ -135,6 +140,82 @@ func newUpstreamOAuthManager(server *Server) *upstreamOAuthManager {
 		pending:  map[string]*upstreamOAuthPending{},
 		locks:    map[string]*sync.Mutex{},
 	}
+}
+
+type upstreamOAuthHostKey struct{}
+type upstreamOAuthInternalOK struct{}
+
+// forRoute marks ctx with the host of the route's configured upstream. Only
+// that host may be reached at an internal address; everything an upstream's
+// metadata points to has to be on the public internet.
+func forRoute(ctx context.Context, route config.Route) context.Context {
+	host := ""
+	if parsed, err := url.Parse(route.Upstream); err == nil {
+		host = strings.ToLower(parsed.Hostname())
+	}
+	return context.WithValue(ctx, upstreamOAuthHostKey{}, host)
+}
+
+// upstreamOAuthTransport refuses connections to loopback, private and
+// link-local addresses, unless the request goes to the route's configured
+// upstream host. The check runs when the connection is made, so a public
+// name that resolves to an internal address is caught as well.
+type upstreamOAuthTransport struct {
+	base *http.Transport
+}
+
+func newUpstreamOAuthTransport() *upstreamOAuthTransport {
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			if ok, _ := ctx.Value(upstreamOAuthInternalOK{}).(bool); ok {
+				return nil
+			}
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			if ip := net.ParseIP(host); ip == nil || internalAddress(ip) {
+				return fmt.Errorf("refusing to connect to the internal address %s named by upstream metadata", host)
+			}
+			return nil
+		},
+	}
+	return &upstreamOAuthTransport{base: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: upstreamOAuthHTTPTimeout,
+		MaxIdleConns:          8,
+		IdleConnTimeout:       time.Minute,
+		// One connection per request: a kept-alive connection would skip
+		// the check above for the next request to the same address.
+		DisableKeepAlives: true,
+	}}
+}
+
+var carrierGradeNAT = net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+func internalAddress(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || carrierGradeNAT.Contains(ip)
+}
+
+func (t *upstreamOAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	upstreamHost, _ := ctx.Value(upstreamOAuthHostKey{}).(string)
+	internalOK := upstreamHost != "" && strings.EqualFold(req.URL.Hostname(), upstreamHost)
+	if !internalOK {
+		// Behind a forward proxy the connection goes to the proxy, which
+		// resolves the name itself; the address cannot be checked here.
+		if proxyURL, err := http.ProxyFromEnvironment(req); err == nil && proxyURL != nil {
+			internalOK = true
+		}
+	}
+	if internalOK {
+		req = req.WithContext(context.WithValue(ctx, upstreamOAuthInternalOK{}, true))
+	}
+	return t.base.RoundTrip(req)
 }
 
 func (m *upstreamOAuthManager) lockFor(key string) *sync.Mutex {
@@ -171,18 +252,10 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-func isLoopbackHostname(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 // checkUpstreamOAuthURL validates an address taken from the upstream's
 // metadata before the gateway talks to it or sends a browser there. It must
 // be HTTPS; plain HTTP is only accepted on the upstream's own origin (an
-// upstream inside the Docker network) or on loopback.
+// upstream inside the Docker network).
 func checkUpstreamOAuthURL(raw string, upstream *url.URL, what string) (*url.URL, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" {
@@ -194,7 +267,7 @@ func checkUpstreamOAuthURL(raw string, upstream *url.URL, what string) (*url.URL
 	switch strings.ToLower(parsed.Scheme) {
 	case "https":
 	case "http":
-		if !sameOrigin(parsed, upstream) && !isLoopbackHostname(parsed.Hostname()) {
+		if !sameOrigin(parsed, upstream) {
 			return nil, fmt.Errorf("upstream metadata names a %s without HTTPS", what)
 		}
 	default:
@@ -304,6 +377,7 @@ func (m *upstreamOAuthManager) discover(ctx context.Context, route config.Route)
 }
 
 func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route config.Route) (upstreamOAuthMetadata, error) {
+	ctx = forRoute(ctx, route)
 	mcpURL, err := upstreamMCPURL(route)
 	if err != nil {
 		return upstreamOAuthMetadata{}, err
@@ -431,6 +505,7 @@ func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route confi
 // dynamic registration. Registering again would orphan every user's grant,
 // so it only happens when issuer or callback address changed.
 func (m *upstreamOAuthManager) client(ctx context.Context, route config.Route, metadata upstreamOAuthMetadata) (auth.UpstreamOAuthClient, error) {
+	ctx = forRoute(ctx, route)
 	redirectURI := m.redirectURI()
 	if configured := strings.TrimSpace(route.UpstreamOAuth.ClientID); configured != "" {
 		return auth.UpstreamOAuthClient{Issuer: metadata.Issuer, ClientID: configured, AuthMethod: "none", RedirectURI: redirectURI}, nil
@@ -631,6 +706,19 @@ func (m *upstreamOAuthManager) begin(ctx context.Context, route config.Route, id
 			delete(m.pending, key)
 		}
 	}
+	// A user who keeps clicking replaces their own oldest attempts and
+	// cannot use up the room of everyone else.
+	own := []string{}
+	for key, pending := range m.pending {
+		if pending.UserID == identity.UserID {
+			own = append(own, key)
+		}
+	}
+	sort.Slice(own, func(i, j int) bool { return m.pending[own[i]].ExpiresAt.Before(m.pending[own[j]].ExpiresAt) })
+	for len(own) >= upstreamOAuthMaxPendingUser {
+		delete(m.pending, own[0])
+		own = own[1:]
+	}
 	if len(m.pending) >= upstreamOAuthMaxPending {
 		m.mu.Unlock()
 		return "", errors.New("too many authorizations are in progress, try again in a few minutes")
@@ -679,7 +767,11 @@ func (m *upstreamOAuthManager) complete(ctx context.Context, route config.Route,
 	if metadata.Issuer != pending.Issuer || client.ClientID != pending.ClientID {
 		return errors.New("the upstream's OAuth settings changed while the authorization was in progress")
 	}
-	token, err := m.tokenRequest(ctx, metadata.TokenEndpoint, client, url.Values{
+	mcpURL, err := upstreamMCPURL(route)
+	if err != nil {
+		return err
+	}
+	token, err := m.tokenRequest(forRoute(ctx, route), metadata.TokenEndpoint, client, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {client.RedirectURI},
@@ -696,6 +788,7 @@ func (m *upstreamOAuthManager) complete(ctx context.Context, route config.Route,
 		Scope:        token.Scope,
 		Issuer:       metadata.Issuer,
 		ClientID:     client.ClientID,
+		Upstream:     mcpURL.String(),
 		ExpiresAt:    token.expiresAt(now),
 		ConnectedAt:  now.Unix(),
 		Account:      strings.TrimSpace(token.WorkspaceName),
@@ -712,8 +805,25 @@ func (m *upstreamOAuthManager) connected(route config.Route, identity *auth.Iden
 	if identity == nil {
 		return false
 	}
-	_, ok := m.server.authManager.RouteUserUpstreamOAuth(route.ID, identity.UserID)
+	_, ok := m.userToken(route, identity.UserID)
 	return ok
+}
+
+// userToken returns the user's connection, but only if it was made for the
+// address the route points to now. Tokens obtained for another upstream are
+// deleted instead of being sent to the new one.
+func (m *upstreamOAuthManager) userToken(route config.Route, userID string) (auth.UpstreamOAuthToken, bool) {
+	token, ok := m.server.authManager.RouteUserUpstreamOAuth(route.ID, userID)
+	if !ok {
+		return auth.UpstreamOAuthToken{}, false
+	}
+	mcpURL, err := upstreamMCPURL(route)
+	if err != nil || token.Upstream != mcpURL.String() {
+		log.Printf("upstream oauth: dropping connection of user=%s, route=%s points to another upstream now", userID, route.ID)
+		_ = m.server.authManager.DeleteRouteUserUpstreamOAuth(route.ID, userID)
+		return auth.UpstreamOAuthToken{}, false
+	}
+	return token, true
 }
 
 // accessToken returns the access token to send to the route's upstream for
@@ -723,7 +833,7 @@ func (m *upstreamOAuthManager) accessToken(ctx context.Context, route config.Rou
 		return "", errUpstreamOAuthNotConnected
 	}
 	manager := m.server.authManager
-	token, ok := manager.RouteUserUpstreamOAuth(route.ID, identity.UserID)
+	token, ok := m.userToken(route, identity.UserID)
 	if !ok {
 		return "", errUpstreamOAuthNotConnected
 	}
@@ -737,7 +847,7 @@ func (m *upstreamOAuthManager) accessToken(ctx context.Context, route config.Rou
 	lock.Lock()
 	defer lock.Unlock()
 
-	token, ok = manager.RouteUserUpstreamOAuth(route.ID, identity.UserID)
+	token, ok = m.userToken(route, identity.UserID)
 	if !ok {
 		return "", errUpstreamOAuthNotConnected
 	}
@@ -754,7 +864,12 @@ func (m *upstreamOAuthManager) accessToken(ctx context.Context, route config.Rou
 		return "", errUpstreamOAuthNotConnected
 	}
 
-	refreshed, err := m.refresh(ctx, route, token)
+	// The refresh must finish even if the client that happened to trigger
+	// it hangs up: the upstream may already have retired the old refresh
+	// token, and the new one has to be stored.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamOAuthRefreshTimeout)
+	defer cancel()
+	refreshed, err := m.refresh(refreshCtx, route, token)
 	if err != nil {
 		var endpointErr *upstreamOAuthEndpointError
 		if errors.As(err, &endpointErr) && endpointErr.grantEnded() {
@@ -788,7 +903,7 @@ func (m *upstreamOAuthManager) refresh(ctx context.Context, route config.Route, 
 		// The tokens belong to a registration that no longer exists.
 		return auth.UpstreamOAuthToken{}, &upstreamOAuthEndpointError{Status: http.StatusBadRequest, Code: "invalid_client", Description: "the gateway's client registration changed"}
 	}
-	response, err := m.tokenRequest(ctx, metadata.TokenEndpoint, client, url.Values{
+	response, err := m.tokenRequest(forRoute(ctx, route), metadata.TokenEndpoint, client, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {token.RefreshToken},
 		"resource":      {metadata.Resource},
@@ -817,7 +932,7 @@ func (m *upstreamOAuthManager) noteRejected(route config.Route, identity *auth.I
 		return
 	}
 	manager := m.server.authManager
-	token, ok := manager.RouteUserUpstreamOAuth(route.ID, identity.UserID)
+	token, ok := m.userToken(route, identity.UserID)
 	if !ok {
 		return
 	}
@@ -840,7 +955,9 @@ func (m *upstreamOAuthManager) noteRejected(route config.Route, identity *auth.I
 // it, revokes the tokens there (RFC 7009, best effort).
 func (m *upstreamOAuthManager) disconnect(ctx context.Context, route config.Route, userID string) error {
 	manager := m.server.authManager
-	token, ok := manager.RouteUserUpstreamOAuth(route.ID, userID)
+	// A connection made for another upstream is only deleted, never
+	// revoked at the address the route points to now.
+	token, ok := m.userToken(route, userID)
 	if !ok {
 		return nil
 	}
@@ -867,7 +984,7 @@ func (m *upstreamOAuthManager) disconnect(ctx context.Context, route config.Rout
 	if client.AuthMethod == "client_secret_post" {
 		form.Set("client_secret", client.ClientSecret)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, metadata.RevocationEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(forRoute(ctx, route), http.MethodPost, metadata.RevocationEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil
 	}
