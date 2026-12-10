@@ -94,7 +94,7 @@ func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Reques
 			UpstreamHost: upstreamHost(route),
 			Highlight:    route.ID == highlightRoute,
 		}
-		if token, ok := s.authManager.RouteUserUpstreamOAuth(route.ID, identity.UserID); ok {
+		if token, ok := s.upstreamOAuth.userToken(route, identity.UserID); ok {
 			view.Connected = true
 			view.Account = token.Account
 			view.ConnectedAt = time.Unix(token.ConnectedAt, 0).Format("2006-01-02 15:04")
