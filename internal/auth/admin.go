@@ -206,6 +206,10 @@ func (m *Manager) RenameRouteSecrets(oldRouteID, newRouteID string) error {
 			newRecord.ForwardHeaders[name] = value
 		}
 	}
+	if newRecord.UpstreamOAuthClient == nil && len(newRecord.UserUpstreamOAuth) == 0 {
+		newRecord.UpstreamOAuthClient = oldRecord.UpstreamOAuthClient
+		newRecord.UserUpstreamOAuth = oldRecord.UserUpstreamOAuth
+	}
 	newRecord.UpdatedAt = time.Now().Unix()
 	delete(m.data.RouteSecrets, oldRouteID)
 	m.deleteEmptyRouteSecretLocked(newRouteID)
@@ -403,7 +407,7 @@ func (m *Manager) deleteEmptyRouteSecretLocked(routeID string) {
 	if record == nil {
 		return
 	}
-	if len(record.Env) == 0 && strings.TrimSpace(record.UpstreamBearer) == "" && len(record.UserUpstreamBearers) == 0 && len(record.ForwardHeaders) == 0 {
+	if len(record.Env) == 0 && strings.TrimSpace(record.UpstreamBearer) == "" && len(record.UserUpstreamBearers) == 0 && len(record.ForwardHeaders) == 0 && record.UpstreamOAuthClient == nil && len(record.UserUpstreamOAuth) == 0 {
 		delete(m.data.RouteSecrets, routeID)
 	}
 }
@@ -634,6 +638,7 @@ func (m *Manager) DeleteUser(userID string) error {
 	}
 	for routeID, record := range m.data.RouteSecrets {
 		delete(record.UserUpstreamBearers, userID)
+		delete(record.UserUpstreamOAuth, userID)
 		m.deleteEmptyRouteSecretLocked(routeID)
 	}
 	return m.saveAndNotifyLocked()

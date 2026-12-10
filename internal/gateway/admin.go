@@ -219,7 +219,13 @@ type routeFormData struct {
 	// UpstreamBearerKey is the route's own key in the route secrets file,
 	// empty for the name derived from the id.
 	UpstreamBearerKey string
+	// Upstream OAuth: the gateway signs in at the upstream per user.
+	UpstreamOAuthEnabled  bool
+	UpstreamOAuthScope    string
+	UpstreamOAuthClientID string
 	// The following describe the state, they are not submitted.
+	UpstreamOAuthUserCount   int
+	UpstreamOAuthCallbackURL string
 	UpstreamBearerSource     string
 	UpstreamBearerFromFile   bool
 	UpstreamBearerDerivedKey string
@@ -330,6 +336,16 @@ func (s *Server) handleAdminRouteSave(w http.ResponseWriter, r *http.Request) {
 	if err := s.authManager.RenameRouteSecrets(formData.OriginalID, route.ID); err != nil {
 		s.renderAdminDashboard(w, r, identity, formData, "", err.Error(), http.StatusBadRequest)
 		return
+	}
+	// The upstream may have changed: look its OAuth setup up again. Without
+	// upstream OAuth the route keeps no registration and no user tokens.
+	s.upstreamOAuth.forgetMetadata(formData.OriginalID)
+	s.upstreamOAuth.forgetMetadata(route.ID)
+	if saved, ok := s.routeByID(route.ID); ok && !saved.UsesUpstreamOAuth() {
+		if err := s.authManager.ClearRouteUpstreamOAuth(route.ID); err != nil {
+			s.renderAdminDashboard(w, r, identity, formData, "", err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// With a token broker the global bearer goes to the broker only after
@@ -1508,6 +1524,7 @@ func (s *Server) decorateRouteSecretFormData(form *routeFormData) {
 	if routeID == "" {
 		routeID = strings.TrimSpace(form.ID)
 	}
+	form.UpstreamOAuthCallbackURL = s.upstreamOAuth.redirectURI()
 	if s.routeSecrets != nil {
 		form.RouteSecretsFile = s.routeSecrets.Path()
 		form.RouteSecretsHint = s.routeSecretsHint(routeID, form.UpstreamBearerKey)
@@ -1521,6 +1538,7 @@ func (s *Server) decorateRouteSecretFormData(form *routeFormData) {
 	form.UserUpstreamBearerConfigured = userBearers
 	if route, ok := s.routeByID(routeID); ok {
 		form.UpstreamBearerSource = s.routeBearerSourceLabel(route)
+		form.UpstreamOAuthUserCount = s.authManager.RouteUpstreamOAuthUserCount(route.ID)
 		form.UpstreamBearerFromFile = s.routeBearerSource(route) == bearerSourceFile
 		form.UpstreamBearerDerivedKey = config.Route{ID: route.ID}.UpstreamBearerSecretKey()
 	}
@@ -1539,6 +1557,9 @@ func parseRouteForm(r *http.Request) (routeFormData, config.Route, error) {
 		PassAuthorization:     formCheckbox(r, "pass_authorization_header"),
 		ResourceDocumentation: strings.TrimSpace(r.FormValue("resource_documentation")),
 		UpstreamBearerKey:     strings.TrimSpace(r.FormValue("upstream_bearer_key")),
+		UpstreamOAuthEnabled:  formCheckbox(r, "upstream_oauth_enabled"),
+		UpstreamOAuthScope:    strings.TrimSpace(r.FormValue("upstream_oauth_scope")),
+		UpstreamOAuthClientID: strings.TrimSpace(r.FormValue("upstream_oauth_client_id")),
 		MCPHTTPSessionMode:    strings.TrimSpace(r.FormValue("mcp_http_session_mode")),
 		OpenAPISessionMode:    strings.TrimSpace(r.FormValue("openapi_session_mode")),
 		AccessVisibility:      defaultIfEmpty(strings.TrimSpace(r.FormValue("access_visibility")), "public"),
@@ -1683,6 +1704,13 @@ func parseRouteForm(r *http.Request) (routeFormData, config.Route, error) {
 		UpstreamBearerKey:     formData.UpstreamBearerKey,
 		Notes:                 formData.Notes,
 		OpenAPISessionMode:    formData.OpenAPISessionMode,
+	}
+	if formData.UpstreamOAuthEnabled {
+		route.UpstreamOAuth = &config.RouteUpstreamOAuth{
+			Enabled:  true,
+			Scope:    formData.UpstreamOAuthScope,
+			ClientID: formData.UpstreamOAuthClientID,
+		}
 	}
 
 	return formData, route, nil
@@ -1840,6 +1868,11 @@ func newRouteFormData(route config.Route, originalID string) routeFormData {
 		ForwardHeaders:        mapToLines(route.ForwardHeaders, "header"),
 		UpstreamEnvironment:   environment,
 		Notes:                 route.Notes,
+	}
+	if route.UpstreamOAuth != nil {
+		form.UpstreamOAuthEnabled = route.UpstreamOAuth.Enabled
+		form.UpstreamOAuthScope = route.UpstreamOAuth.Scope
+		form.UpstreamOAuthClientID = route.UpstreamOAuth.ClientID
 	}
 	if route.Stdio != nil {
 		form.StdioCommand = route.Stdio.Command
@@ -2683,6 +2716,28 @@ const adminDashboardTemplate = `
                   <p class="hint" style="margin-top:.2rem;">Aus lassen, wenn der Gateway interne Header wie <code>Authorization: Bearer ...</code> setzen soll.</p>
                 </span>
               </label>
+              <details style="margin-top:.85rem;"{{if .SelectedRoute.UpstreamOAuthEnabled}} open{{end}}>
+                <summary>Upstream OAuth (Anmeldung je Nutzer)</summary>
+                <div style="margin-top:.8rem;">
+                  <p class="hint">Fuer MCP-Server, die selbst per OAuth geschuetzt sind, z.B. gehostete Dienste wie <code>https://mcp.notion.com</code>. Jeder Nutzer verbindet einmalig sein eigenes Konto unter <code>/account/connections</code>; der Gateway speichert die Tokens verschluesselt, erneuert sie und sendet sie an den Upstream. Endpunkte findet der Gateway selbst (Discovery), als Client registriert er sich dynamisch.</p>
+                  <label class="checkbox-row">
+                    <input id="upstream_oauth_enabled" name="upstream_oauth_enabled" type="checkbox" {{if .SelectedRoute.UpstreamOAuthEnabled}}checked{{end}}>
+                    <span>
+                      Upstream OAuth verwenden
+                      <p class="hint" style="margin-top:.2rem;">Upstream-Bearer und "Inbound Authorization weiterreichen" gelten dann fuer diese Route nicht. Aktuell verbunden: {{.SelectedRoute.UpstreamOAuthUserCount}} Nutzer.</p>
+                    </span>
+                  </label>
+                  <div class="field">
+                    <label for="upstream_oauth_scope">Scope (optional)</label>
+                    <input id="upstream_oauth_scope" name="upstream_oauth_scope" type="text" class="mono" value="{{.SelectedRoute.UpstreamOAuthScope}}" placeholder="leer = Vorgabe des Dienstes">
+                  </div>
+                  <div class="field">
+                    <label for="upstream_oauth_client_id">Client-ID (optional)</label>
+                    <input id="upstream_oauth_client_id" name="upstream_oauth_client_id" type="text" class="mono" value="{{.SelectedRoute.UpstreamOAuthClientID}}" placeholder="leer = dynamische Registrierung">
+                    <p class="hint">Nur noetig, wenn der Dienst keine dynamische Registrierung anbietet: dort einen oeffentlichen Client (ohne Secret, mit PKCE) mit dieser Redirect-URI anlegen: <code>{{.SelectedRoute.UpstreamOAuthCallbackURL}}</code></p>
+                  </div>
+                </div>
+              </details>
               <details style="margin-top:.85rem;">
                 <summary>Upstream Bearer Auth</summary>
                 <div style="margin-top:.8rem;">

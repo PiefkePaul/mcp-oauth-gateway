@@ -311,7 +311,12 @@ type routeSecretRecord struct {
 	UpstreamBearer      string            `json:"upstream_bearer,omitempty"`
 	UserUpstreamBearers map[string]string `json:"user_upstream_bearers,omitempty"`
 	ForwardHeaders      map[string]string `json:"forward_headers,omitempty"`
-	UpdatedAt           int64             `json:"updated_at"`
+	// UpstreamOAuthClient is the gateway's own client registration at the
+	// upstream's authorization server; UserUpstreamOAuth holds the tokens
+	// of each user who connected an account there, by user ID.
+	UpstreamOAuthClient *UpstreamOAuthClient           `json:"upstream_oauth_client,omitempty"`
+	UserUpstreamOAuth   map[string]*UpstreamOAuthToken `json:"user_upstream_oauth,omitempty"`
+	UpdatedAt           int64                          `json:"updated_at"`
 }
 
 type tokenResponse struct {
@@ -3049,7 +3054,10 @@ const accountTemplate = `
   <div class="stat-tile"><div class="label">Gruppen</div><div class="value" style="font-size:1.05rem;">{{if .GroupNames}}{{range $idx, $name := .GroupNames}}{{if $idx}}, {{end}}{{$name}}{{end}}{{else}}keine{{end}}</div></div>
   <div class="stat-tile"><div class="label">Ger&auml;te</div><div class="value">{{len .Devices}}</div></div>
 </div>
-{{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin-Dashboard &ouml;ffnen</a>{{end}}
+<div class="cluster">
+  {{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin-Dashboard &ouml;ffnen</a>{{end}}
+  <a class="btn btn-ghost btn-sm" href="/account/connections">Verbundene Dienste</a>
+</div>
 
 <div>
   <div class="fieldset-title" style="margin-top:0;">Registrierte Clients / Ger&auml;te</div>

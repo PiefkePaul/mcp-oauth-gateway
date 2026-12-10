@@ -140,13 +140,17 @@ type Route struct {
 	// UpstreamBearerKey names the entry of the route secrets file that
 	// holds this route's upstream bearer. Empty means the name derived
 	// from the route id, see UpstreamBearerSecretKey.
-	UpstreamBearerKey     string           `yaml:"upstream_bearer_key,omitempty"`
-	Access                RouteAccess      `yaml:"access"`
-	Deployment            *RouteDeployment `yaml:"deployment,omitempty"`
-	Stdio                 *RouteStdio      `yaml:"stdio,omitempty"`
-	OpenAPI               *RouteOpenAPI    `yaml:"openapi,omitempty"`
-	ResourceDocumentation string           `yaml:"resource_documentation"`
-	Notes                 string           `yaml:"notes"`
+	UpstreamBearerKey string `yaml:"upstream_bearer_key,omitempty"`
+	// UpstreamOAuth makes the gateway an OAuth client of the upstream: every
+	// gateway user connects their own account there and the gateway sends
+	// that user's access token. Only for HTTP routes.
+	UpstreamOAuth         *RouteUpstreamOAuth `yaml:"upstream_oauth,omitempty"`
+	Access                RouteAccess         `yaml:"access"`
+	Deployment            *RouteDeployment    `yaml:"deployment,omitempty"`
+	Stdio                 *RouteStdio         `yaml:"stdio,omitempty"`
+	OpenAPI               *RouteOpenAPI       `yaml:"openapi,omitempty"`
+	ResourceDocumentation string              `yaml:"resource_documentation"`
+	Notes                 string              `yaml:"notes"`
 	// OpenAPISessionMode controls the MCP-to-OpenAPI adapter: "pooled"
 	// (default) keeps one MCP session per agent, "per_request" opens a fresh
 	// session for every OpenAPI call.
@@ -159,6 +163,27 @@ const (
 	OpenAPISessionPooled     = "pooled"
 	OpenAPISessionPerRequest = "per_request"
 )
+
+// RouteUpstreamOAuth configures OAuth towards an upstream that is itself
+// an OAuth protected MCP server, e.g. a hosted one. Endpoints are found by
+// discovery (RFC 9728, RFC 8414); the gateway registers itself with
+// dynamic client registration unless ClientID names a client that was
+// registered by hand.
+type RouteUpstreamOAuth struct {
+	Enabled bool `yaml:"enabled"`
+	// Scope is sent with the authorization request. Empty leaves the
+	// choice to the upstream.
+	Scope string `yaml:"scope,omitempty"`
+	// ClientID is a public client (no secret) registered at the upstream's
+	// authorization server with the gateway's callback URL.
+	ClientID string `yaml:"client_id,omitempty"`
+}
+
+// UsesUpstreamOAuth reports whether the gateway authenticates to the
+// route's upstream with the calling user's own OAuth token.
+func (r Route) UsesUpstreamOAuth() bool {
+	return r.Transport == "http" && r.UpstreamOAuth != nil && r.UpstreamOAuth.Enabled
+}
 
 type RouteDeployment struct {
 	Type          string   `yaml:"type"`
@@ -669,6 +694,22 @@ func normalizeRoute(route *Route) error {
 		}
 	}
 
+	if route.UpstreamOAuth != nil {
+		oauth := *route.UpstreamOAuth
+		oauth.Scope = strings.Join(strings.Fields(oauth.Scope), " ")
+		oauth.ClientID = strings.TrimSpace(oauth.ClientID)
+		switch {
+		case !oauth.Enabled && oauth.Scope == "" && oauth.ClientID == "":
+			route.UpstreamOAuth = nil
+		case oauth.Enabled && route.Transport != "http":
+			return fmt.Errorf("route %q upstream_oauth is only available for http routes", route.ID)
+		case oauth.Enabled && route.PassAuthorization:
+			return fmt.Errorf("route %q cannot combine upstream_oauth with pass_authorization_header", route.ID)
+		default:
+			route.UpstreamOAuth = &oauth
+		}
+	}
+
 	if route.ResourceDocumentation != "" {
 		docURL, err := url.Parse(strings.TrimSpace(route.ResourceDocumentation))
 		if err != nil || docURL.Scheme == "" || docURL.Host == "" {
@@ -939,6 +980,10 @@ func cloneRoutes(routes []Route) []Route {
 		if routes[i].OpenAPI != nil {
 			openapi := cloneRouteOpenAPI(*routes[i].OpenAPI)
 			cloned[i].OpenAPI = &openapi
+		}
+		if routes[i].UpstreamOAuth != nil {
+			oauth := *routes[i].UpstreamOAuth
+			cloned[i].UpstreamOAuth = &oauth
 		}
 	}
 	return cloned

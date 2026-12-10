@@ -41,6 +41,10 @@ type Server struct {
 	secretBroker        *secretBroker
 	missingBearerMu     sync.Mutex
 	missingBearerLogged map[string]time.Time
+
+	// upstreamOAuth connects users to upstreams that are OAuth protected
+	// themselves, see upstream_oauth.go.
+	upstreamOAuth *upstreamOAuthManager
 }
 
 func New(cfg *config.Config, authManager *auth.Manager) (*Server, error) {
@@ -58,6 +62,7 @@ func New(cfg *config.Config, authManager *auth.Manager) (*Server, error) {
 		mcpSessions: newMCPSessionPool(),
 		health:      newHealthStore(),
 	}
+	server.upstreamOAuth = newUpstreamOAuthManager(server)
 	if cfg.RouteSecrets.File != "" {
 		server.routeSecrets = secretsfile.Open(cfg.RouteSecrets.File)
 	}
@@ -203,6 +208,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authManager.HandleClientRegistration(w, r)
 		return
 	case "/authorize":
+		if s.interceptAuthorizeForUpstream(w, r) {
+			return
+		}
 		s.authManager.HandleAuthorize(w, r)
 		return
 	case "/token":
@@ -231,6 +239,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/account/register":
 		s.authManager.HandleAccountRegister(w, r)
+		return
+	case upstreamOAuthConnectionsPath:
+		s.handleUpstreamConnections(w, r)
+		return
+	case upstreamOAuthConnectPath:
+		s.handleUpstreamConnect(w, r)
+		return
+	case upstreamOAuthDisconnectPath:
+		s.handleUpstreamDisconnect(w, r)
+		return
+	case upstreamOAuthCallbackPath:
+		s.handleUpstreamCallback(w, r)
 		return
 	case "/admin":
 		s.handleAdminDashboard(w, r)
@@ -570,6 +590,7 @@ func (s *Server) newReverseProxy(route config.Route) (http.Handler, error) {
 
 	upstreamBasePath := joinURLPath(target.Path, route.NormalizedUpstreamPath)
 	publicBasePath := route.PublicMCPPath()
+	upstreamOAuth := route.UsesUpstreamOAuth()
 
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -581,15 +602,23 @@ func (s *Server) newReverseProxy(route config.Route) (http.Handler, error) {
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = joinRawQuery(target.RawQuery, pr.In.URL.RawQuery)
 
-			pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
-			pr.SetXForwarded()
-			if forwardedHost := strings.TrimSpace(pr.In.Header.Get("X-Forwarded-Host")); forwardedHost != "" {
-				pr.Out.Header.Set("X-Forwarded-Host", forwardedHost)
+			if upstreamOAuth {
+				// Typically a service of someone else: it learns neither
+				// who called the gateway from where nor the gateway's
+				// cookies. (Rewrite already dropped Forwarded and the
+				// X-Forwarded-* headers of the incoming request.)
+				pr.Out.Header.Del("Cookie")
+			} else {
+				pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+				pr.SetXForwarded()
+				if forwardedHost := strings.TrimSpace(pr.In.Header.Get("X-Forwarded-Host")); forwardedHost != "" {
+					pr.Out.Header.Set("X-Forwarded-Host", forwardedHost)
+				}
+				if forwardedProto := strings.TrimSpace(pr.In.Header.Get("X-Forwarded-Proto")); forwardedProto != "" {
+					pr.Out.Header.Set("X-Forwarded-Proto", forwardedProto)
+				}
+				pr.Out.Header.Set("X-Forwarded-Prefix", route.NormalizedPathPrefix)
 			}
-			if forwardedProto := strings.TrimSpace(pr.In.Header.Get("X-Forwarded-Proto")); forwardedProto != "" {
-				pr.Out.Header.Set("X-Forwarded-Proto", forwardedProto)
-			}
-			pr.Out.Header.Set("X-Forwarded-Prefix", route.NormalizedPathPrefix)
 
 			if !route.PassAuthorization {
 				pr.Out.Header.Del("Authorization")
@@ -612,6 +641,15 @@ func (s *Server) newReverseProxy(route config.Route) (http.Handler, error) {
 				}
 				pr.Out.Header.Set(headerName, value)
 			}
+			if upstreamOAuth {
+				// The user's own token for the upstream, looked up by the
+				// handler below. Route bearers do not apply.
+				pr.Out.Header.Del("Authorization")
+				if token, _ := pr.In.Context().Value(upstreamAccessTokenKey{}).(string); token != "" {
+					pr.Out.Header.Set("Authorization", "Bearer "+token)
+				}
+				return
+			}
 			if upstreamBearer, _ := s.resolveUpstreamBearer(route, identity); upstreamBearer != "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+upstreamBearer)
 			}
@@ -628,6 +666,22 @@ func (s *Server) newReverseProxy(route config.Route) (http.Handler, error) {
 		},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamOAuth {
+			token, err := s.upstreamOAuth.accessToken(r.Context(), route, auth.IdentityFromContext(r.Context()))
+			switch {
+			case errors.Is(err, errUpstreamOAuthNotConnected):
+				s.writeUpstreamAuthorizationRequired(w, route)
+				return
+			case err != nil:
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"error":             "upstream_token_unavailable",
+					"error_description": "the gateway could not renew your access to the upstream service; try again shortly",
+				})
+				return
+			}
+			proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), upstreamAccessTokenKey{}, token)))
+			return
+		}
 		// Strict mode: a route whose bearer should be in the route
 		// secrets file but is not is answered here. Forwarding it without
 		// a bearer, or with the old one from the auth store, would hide
@@ -654,22 +708,43 @@ func (s *Server) rewriteUpstreamUnauthorized(route config.Route, resp *http.Resp
 	if resp.StatusCode != http.StatusUnauthorized || route.PassAuthorization {
 		return nil
 	}
+	if route.UsesUpstreamOAuth() {
+		// The user's token was refused: have the next request renew it.
+		var identity *auth.Identity
+		if resp.Request != nil {
+			identity = auth.IdentityFromContext(resp.Request.Context())
+		}
+		s.upstreamOAuth.noteRejected(route, identity)
+		log.Printf("gateway upstream rejected the user's oauth token route=%s status=401", route.ID)
+		replaceUpstreamResponse(resp, http.StatusBadGateway, upstreamOAuthRejectedBody)
+		return nil
+	}
 	_, userBearers := s.authManager.RouteUpstreamBearerConfigured(route.ID)
 	log.Printf("gateway upstream rejected credentials route=%s status=401 upstream_bearer_source=%q user_upstream_bearers=%d", route.ID, s.routeBearerSource(route), len(userBearers))
 
+	replaceUpstreamResponse(resp, http.StatusBadGateway, upstreamUnauthorizedBody)
+	return nil
+}
+
+// upstreamOAuthRejectedBody explains a 401 the upstream gave to the user's
+// own OAuth token.
+const upstreamOAuthRejectedBody = `{"error":"upstream_unauthorized","error_description":"the upstream service rejected your access token; the gateway renews it on the next request, and if that keeps failing reconnect the service under /account/connections"}` + "\n"
+
+// replaceUpstreamResponse swaps an upstream response for a JSON answer of
+// the gateway's own.
+func replaceUpstreamResponse(resp *http.Response, status int, body string) {
 	_ = resp.Body.Close()
-	resp.StatusCode = http.StatusBadGateway
-	resp.Status = fmt.Sprintf("%d %s", http.StatusBadGateway, http.StatusText(http.StatusBadGateway))
+	resp.StatusCode = status
+	resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	resp.Header = http.Header{}
 	resp.Header.Set("Content-Type", "application/json")
 	resp.Header.Set("Cache-Control", "no-store")
 	resp.Header.Set("X-Content-Type-Options", "nosniff")
-	resp.Body = io.NopCloser(strings.NewReader(upstreamUnauthorizedBody))
-	resp.ContentLength = int64(len(upstreamUnauthorizedBody))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(upstreamUnauthorizedBody)))
+	resp.Body = io.NopCloser(strings.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	resp.TransferEncoding = nil
 	resp.Trailer = nil
-	return nil
 }
 
 // maxPathUnescapeRounds bounds how often a path segment is unescaped again
