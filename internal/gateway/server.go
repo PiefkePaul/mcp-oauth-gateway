@@ -240,6 +240,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/account/register":
 		s.authManager.HandleAccountRegister(w, r)
 		return
+	case accountRoutesPath:
+		s.handleAccountRoutes(w, r)
+		return
 	case upstreamOAuthConnectionsPath:
 		s.handleUpstreamConnections(w, r)
 		return
@@ -416,6 +419,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		"authorization_endpoint":            s.absoluteURL("/authorize"),
 		"token_endpoint":                    s.absoluteURL("/token"),
 		"account_portal_url":                s.absoluteURL("/account"),
+		"account_routes_url":                s.absoluteURL(accountRoutesPath),
 		"admin_dashboard_url":               s.absoluteURL("/admin"),
 		"self_signup_enabled":               s.cfg.AllowSelfSignup,
 		"routes":                            routes,
