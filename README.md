@@ -45,6 +45,7 @@ Wichtig:
 - Eigene Account-Seite mit Passwortwechsel und Logout
 - Pro Route Zugriffsregeln setzen: public, restricted oder admin-only
 - Private Routen aus dem oeffentlichen Katalog ausblenden
+- Routenliste als JSON fuer angemeldete Clients unter `/account/routes` (auch private Routen, die der Aufrufer nutzen darf)
 - Routen-Konfiguration importieren und exportieren
 - Deployment-Metadaten wie `MCP_HTTP_SESSION_MODE` oder interne Upstream-Env-Werte pro Route speichern
 - Optionales Docker-Management fuer HTTP-MCP-Container aus bestehenden Images
@@ -136,6 +137,7 @@ Der Gateway steht typischerweise offen im Internet und schuetzt Server, die viel
 - **Zugangsdaten in `forward_headers`:** Werte von Headern, deren Name `authorization`, `token`, `secret`, `password`, `key` oder `cookie` enthaelt, wandern beim Speichern und beim Start in den verschluesselten Auth-Store. In `routes.yaml`, im Export und im Dashboard steht dann nur `{gateway-secret}`. Wer eine `routes.yaml` mit diesem Marker auf einen Gateway mit anderem Auth-Store importiert, muss den Wert neu eintragen. **Vor dem ersten Start mit dieser Version** eine vollstaendige Kopie der `routes.yaml` sichern (nur fuer den Betreiber lesbar, sie enthaelt die Zugangsdaten im Klartext): aeltere Versionen kennen den Marker nicht und wuerden ihn woertlich an den Upstream senden, ein Rollback braucht also die alte Datei.
 - **STDIO-Prozesse** erben die Umgebung des Gateways ohne dessen eigene `MCP_GATEWAY_*`-Variablen, also ohne Master-Key und Bootstrap-Passwort.
 - **Oeffentliche Endpunkte** (`/?format=json`, `/<route>`, `/healthz`) nennen keine Upstream-Adressen und keine Betriebsdetails mehr; Admins sehen die Upstream-Adresse weiterhin.
+- **Routenliste `/account/routes`:** nur mit Anmeldung, nur Routen, die der Aufrufer nutzen darf, ohne Zugangsdaten. Wer einen gateway-weiten persoenlichen Token (oder mit `MCP_GATEWAY_ALLOW_UNBOUND_TOKENS=true` einen ungebundenen OAuth Token) besitzt, erfaehrt damit Namen, Pfade und Status aller Routen seines Nutzers, auch der privaten. Das ist gewollt, heisst aber: solche Tokens nur Diensten geben, die diese Liste kennen duerfen.
 - **Empfehlungen fuer den Betrieb:** `docker.sock` nur mounten, wenn Managed Deployments wirklich genutzt werden. Den Container-Port nicht zusaetzlich am Host veroeffentlichen, wenn ein Reverse Proxy davor steht. Upstream-MCP-Server nur im internen Netz des Gateways erreichbar machen. Routen zu maechtigen Servern (Portainer, Shell, GitHub) auf `mode: admin` oder `restricted` stellen. Images auf feste Versionen statt `latest` pinnen. Master-Key und Bootstrap-Passwort nie in Wikis oder Tickets ablegen.
 
 ## Deployment
@@ -524,6 +526,45 @@ Der Gateway zeigt unter `https://mcp.example.com/` alle Routen, die nicht als pr
 - OpenAPI Adapter URL: `https://mcp.example.com/<route>/openapi.json`
 
 Private Routen erscheinen nicht im Katalog. Ihre Docs-Seite ist nur fuer angemeldete Nutzer mit passender Berechtigung sichtbar.
+
+### Routenliste fuer angemeldete Clients
+
+`GET /account/routes` liefert als JSON alle Routen, die der Aufrufer nutzen darf, auch solche mit `visibility: private`. Gedacht ist der Endpunkt fuer Dienste, die neue MCP-Server des Gateways selbst uebernehmen sollen, ohne die `routes.yaml` zu lesen.
+
+```bash
+curl -H "Authorization: Bearer mgw_..." https://mcp.example.com/account/routes
+```
+
+```json
+{
+  "service": "mcp-oauth-gateway",
+  "public_base_url": "https://mcp.example.com",
+  "etag": "W/\"3f0c...\"",
+  "routes": [
+    {
+      "id": "n8n",
+      "display_name": "n8n MCP",
+      "path_prefix": "/n8n",
+      "visibility": "private",
+      "mcp_url": "https://mcp.example.com/n8n/mcp",
+      "openapi_spec_url": "https://mcp.example.com/n8n/openapi.json",
+      "route_info_url": "https://mcp.example.com/n8n",
+      "protected_resource_metadata_url": "https://mcp.example.com/.well-known/oauth-protected-resource/n8n/mcp",
+      "scopes_supported": ["mcp"],
+      "health": {"status": "ok", "checked_at": "2026-12-12T18:00:00Z", "latency_ms": 41, "tool_count": 12}
+    }
+  ]
+}
+```
+
+- **Anmeldung:** Bearer Token (persoenlicher Token aus dem Account-Portal oder OAuth Access Token) oder die Browser-Sitzung. Ohne gueltige Anmeldung kommt `401` mit `WWW-Authenticate: Bearer`. Einen eigenen OAuth-Ablauf fuer diesen Endpunkt gibt es nicht: der Gateway stellt im Standardbetrieb keine OAuth Tokens fuer sich als Ganzes aus. Dienste nehmen einen persoenlichen Token. Schickt eine Anfrage einen `Authorization`-Header mit, zaehlt nur dieser: ein ungueltiger Token wird abgelehnt, auch wenn daneben ein gueltiges Sitzungs-Cookie liegt.
+- **Was in der Liste steht:** jede Route, die die Zugriffsregeln (`mode`, Allow- und Deny-Listen) dem Nutzer erlauben, und fuer die der vorgelegte Token gilt. Ein persoenlicher Token gilt gateway-weit und sieht alle erlaubten Routen. Ein OAuth Access Token ist an einen MCP-Server gebunden und sieht nur dessen Route. Mit `MCP_GATEWAY_ALLOW_UNBOUND_TOKENS=true` gilt wie am Proxy: ein OAuth Token ohne Bindung sieht dann alle erlaubten Routen. Wer keine Route nutzen darf, bekommt `200` mit leerer Liste.
+- **Was nicht in der Liste steht:** Upstream Bearer, `forward_headers`, Zugriffslisten und Fehlerdetails der Checks. Die Upstream-Adresse (`upstream`) sieht nur die Browser-Sitzung eines Admins, kein Token, auch nicht der eines Admins.
+- **`description`** ist das Notizfeld der Route, **`resource_documentation`** der Doku-Link; beide fehlen, wenn sie leer sind.
+- **`upstream_oauth`** steht nur bei Routen mit Upstream OAuth: `connected` sagt, ob der Nutzer dort ein Konto verbunden hat, `connect_url` nennt die Seite dafuer. Ohne Verbindung antwortet die Route mit `403 upstream_authorization_required`.
+- **Aenderungen billig erkennen:** Die Antwort traegt einen `ETag` (auch als Feld `etag`). Mit `If-None-Match: <etag>` antwortet der Gateway `304 Not Modified` ohne Body, solange sich die Liste nicht geaendert hat. In den ETag gehen alle Felder ein ausser Zeitpunkt und Latenz des letzten Checks; ein Wechsel von Status oder Tool-Anzahl aendert ihn also. Die Anmeldung wird auch bei `If-None-Match` geprueft. Die Antwort ist mit `Cache-Control: private, no-cache` markiert und gehoert nicht in gemeinsame Caches.
+
+Der oeffentliche Katalog `/?format=json` bleibt unveraendert und listet weiter nur nicht-private Routen, mit oder ohne Anmeldung. Er nennt den neuen Endpunkt im Feld `account_routes_url`.
 
 ## Route Access
 
