@@ -174,7 +174,7 @@ func TestAccountRoutesRequireAuthentication(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s: expected 401, got %d", name, rec.Code)
 		}
-		if !strings.Contains(rec.Header().Get("WWW-Authenticate"), `resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"`) {
+		if rec.Header().Get("WWW-Authenticate") != `Bearer realm="mcp-oauth-gateway"` {
 			t.Fatalf("%s: expected a bearer challenge, got %q", name, rec.Header().Get("WWW-Authenticate"))
 		}
 		if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("ETag") != "" {
@@ -324,6 +324,114 @@ func TestAccountRoutesResourceBoundTokenSeesOnlyItsRoute(t *testing.T) {
 		t.Fatalf("a token bound to one route must list only that route, got %v", ids)
 	}
 
+	// Without the permission the token still identifies its user, but
+	// opens nothing.
+	route, _ := server.routeByID("team")
+	route.Access.AllowedUsers = nil
+	if err := server.upsertRoute("team", route); err != nil {
+		t.Fatalf("save route: %v", err)
+	}
+	if _, ids := decodeAccountRoutes(t, accountRoutesRequest(server, bound, nil, "")); len(ids) != 0 {
+		t.Fatalf("a withdrawn permission must empty the bound token's list, got %v", ids)
+	}
+	// Once its route is gone the token is good for nothing.
+	if err := server.deleteRoute("team"); err != nil {
+		t.Fatalf("delete route: %v", err)
+	}
+	if rec := accountRoutesRequest(server, bound, nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for a token whose route was deleted, got %d", rec.Code)
+	}
+}
+
+func TestAccountRoutesDeletedUserIsRefused(t *testing.T) {
+	server := accountRoutesTestServer(t)
+	userID, cookies := loginTestUser(t, server, "member@example.com")
+	personal, _, err := server.authManager.CreatePersonalAccessToken(userID, "test", time.Hour)
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	bound := oauthAccessTokenFor(t, server, cookies, "https://mcp.example.com/team/mcp")
+	if err := server.authManager.DeleteUser(userID); err != nil {
+		t.Fatalf("delete user: %v", err)
+	}
+
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"personal token": accountRoutesRequest(server, personal, nil, ""),
+		"oauth token":    accountRoutesRequest(server, bound, nil, ""),
+		"session":        accountRoutesRequest(server, "", cookies, ""),
+	} {
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s of a deleted user: expected 401, got %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAccountRoutesDenyRulesByGroupAndForAdminSessions(t *testing.T) {
+	server := accountRoutesTestServer(t)
+	userID, cookies := loginTestUser(t, server, "guest@example.com")
+	group, err := server.authManager.CreateGroup("blocked")
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	if err := server.authManager.SetUserGroups(userID, []string{group.ID}); err != nil {
+		t.Fatalf("set groups: %v", err)
+	}
+	route, _ := server.routeByID("hidden")
+	route.Access.DeniedGroups = []string{"blocked"}
+	if err := server.upsertRoute("hidden", route); err != nil {
+		t.Fatalf("save route: %v", err)
+	}
+	if _, ids := decodeAccountRoutes(t, accountRoutesRequest(server, "", cookies, "")); strings.Join(ids, ",") != "open,banned" {
+		t.Fatalf("a denied group must hide the route, got %v", ids)
+	}
+
+	// "banned" denies the admin by name; the browser session obeys that too.
+	adminCookies := adminTestSession(t, server)
+	if _, ids := decodeAccountRoutes(t, accountRoutesRequest(server, "", adminCookies, "")); strings.Join(ids, ",") != "open,hidden,team,ops" {
+		t.Fatalf("a deny rule must hold for an admin session, got %v", ids)
+	}
+}
+
+func TestAccountRoutesMethodsAndCrossOrigin(t *testing.T) {
+	server := accountRoutesTestServer(t)
+	member := personalTokenFor(t, server, "member@example.com", false)
+
+	head := httptest.NewRequest(http.MethodHead, "https://mcp.example.com/account/routes", nil)
+	head.Header.Set("Authorization", "Bearer "+member)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, head)
+	etag := rec.Header().Get("ETag")
+	if rec.Code != http.StatusOK || etag == "" {
+		t.Fatalf("expected 200 with an ETag for HEAD, got %d", rec.Code)
+	}
+
+	// Any current representation matches "*", and so does the strong form.
+	for _, validator := range []string{"*", strings.TrimPrefix(etag, "W/")} {
+		if rec := accountRoutesRequest(server, member, nil, validator); rec.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match %s: expected 304, got %d", validator, rec.Code)
+		}
+	}
+	if rec := accountRoutesRequest(server, "", nil, "*"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without credentials, got %d", rec.Code)
+	}
+
+	// Other origins get no permission to read the list.
+	cross := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/account/routes", nil)
+	cross.Header.Set("Authorization", "Bearer "+member)
+	cross.Header.Set("Origin", "https://evil.example.com")
+	rec = httptest.NewRecorder()
+	server.ServeHTTP(rec, cross)
+	for name := range rec.Header() {
+		if strings.HasPrefix(strings.ToLower(name), "access-control-") {
+			t.Fatalf("the route list must not send CORS headers, got %s", name)
+		}
+	}
+	options := httptest.NewRequest(http.MethodOptions, "https://mcp.example.com/account/routes", nil)
+	rec = httptest.NewRecorder()
+	server.ServeHTTP(rec, options)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for OPTIONS, got %d", rec.Code)
+	}
 }
 
 func TestAccountRoutesEmptyList(t *testing.T) {

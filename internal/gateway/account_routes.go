@@ -61,7 +61,9 @@ func (s *Server) handleAccountRoutes(w http.ResponseWriter, r *http.Request) {
 	routes := s.routesSnapshot()
 	identity, credentialCovers, showUpstream, ok := s.authenticateAccountRoutes(r, routes)
 	if !ok {
-		w.Header().Set("WWW-Authenticate", s.authManager.ChallengeHeader(s.absoluteURL("/.well-known/oauth-protected-resource"), ""))
+		// No resource_metadata: it would send OAuth clients after a token
+		// for the gateway as a whole, which /authorize does not issue.
+		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-oauth-gateway"`)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error":             "unauthorized",
