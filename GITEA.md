@@ -31,6 +31,10 @@ Stand 18.11.2026. Gilt für Menschen und KI-Agenten (Claude, Claude Code, Codex,
 ## Merge und Deploy
 - Änderungen immer auf einem Branch mit PR in Gitea. Gemergt wird von Paul oder mit seinem ausdrücklichen Go.
 - Merges deployen nie automatisch. Deploy per Hand auf eine feste `sha-…`-Version, Rollback = vorige `sha-…`.
+- Die Instanz auf der NAS ist seit dem 24.11.2026 ein Portainer-Stack (Stack `mcp`, Issue #27). Deploy = Image vorab auf der NAS ziehen, im Stack-Editor den `sha-…`-Tag ändern, „Update the stack“ **ohne** „Re-pull image“ (der Stack enthält lokal gebaute Images, ein Re-pull bricht ab). Kein `docker compose up` mehr im alten Projektordner.
+- Das Update erstellt alle Container des Stacks neu, also auch die MCP-Server. Nur nach Pauls Go für genau diesen Tag-Wechsel.
+- Der Portainer-MCP läuft hinter diesem Gateway und dem Reverse Proxy: die Stacks `mcp` und `proxy` nie über diesen MCP ändern.
+- Allgemeine Hinweise zum Betrieb als Stack: `README.md`, Abschnitt „Betrieb als Portainer-Stack“. Interne Details: NAS-Wiki `infrastruktur/portainer` und `services/mcp-oauth-gateway/konfiguration`.
 
 ## CI (Gitea Actions)
 - Jobs ohne Docker: `runs-on: ubuntu-latest` (Gitea-Runner `gitea-nas-1`, bewusst ohne Docker-Zugang).
@@ -59,4 +63,5 @@ Stand 18.11.2026. Gilt für Menschen und KI-Agenten (Claude, Claude Code, Codex,
 ## Quellen (NAS-Wiki, intern)
 - `infrastruktur/github-gitea-umzug/plan`, `.../ci-umstellung`, `.../vorlage-docker-workflow`
 - `services/git-sync/status`
+- `infrastruktur/portainer`, `services/mcp-oauth-gateway/konfiguration`
 - `infrastruktur/schluessel-inventar`
