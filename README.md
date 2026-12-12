@@ -149,7 +149,34 @@ Der Gateway steht typischerweise offen im Internet und schuetzt Server, die viel
 
 Wenn `/config/routes.yaml` beim Start fehlt, erstellt der Gateway automatisch eine leere Datei mit `routes: []`. Das `/config`-Volume muss trotzdem les- und schreibbar sein, damit das Dashboard Routen speichern kann.
 
-Ein Compose-Beispiel liegt in [docker-compose.example.yaml](/Volumes/ssd-data/Docker/mcp-oauth-gateway/docker-compose.example.yaml).
+Ein Compose-Beispiel liegt in [docker-compose.example.yaml](docker-compose.example.yaml).
+
+### Betrieb als Portainer-Stack
+
+Der Gateway laeuft auch als Stack in Portainer. Das Compose-Beispiel gilt weiter, mit diesen Unterschieden:
+
+- **Absolute Pfade.** Portainer legt die Stack-Datei in seinem eigenen Datenordner ab (`/data/compose/<ID>/v<N>/`) und arbeitet von dort. Relative Bind-Mounts wie `./config` zeigen dann in diesen Ordner, nicht in deinen Projektordner. Alle Bind-Mounts, `env_file`-Pfade und Secrets-Dateien deshalb absolut angeben (`/pfad/zum/gateway/config:/config`).
+- **Kein `build:`.** Im Stack ein fertiges Image mit festem Tag eintragen, zum Beispiel `sha-<kurz>`. `latest` macht einen Rollback unmoeglich, weil der vorige Stand keinen Namen mehr hat.
+- **Nur ein Verwalter.** Ein Compose-Projekt, das als Stack uebernommen wurde, nur noch in Portainer aendern (Stack-Editor oder API). Ein `docker compose up` im alten Projektordner arbeitet mit einer veralteten Datei und stellt deren Stand wieder her.
+- **Gleicher Projektname bei der Uebernahme.** Heisst der Stack wie das bisherige Compose-Projekt, bleiben Netze und benannte Volumes erhalten; Portainer erstellt nur die Container neu.
+
+**Update auf ein neues Image:**
+
+1. Laufenden Tag pruefen und notieren (das ist der Rollback-Tag). `config/routes.yaml` und `data/auth-store.enc` sichern, die Stack-Datei aus dem Editor kopieren. Ob Portainer die vorige Fassung der Stack-Datei aufhebt, haengt von Edition und Version ab; darauf nicht verlassen.
+2. Neues Image auf dem Docker-Host ziehen: `docker pull <registry>/mcp-oauth-gateway:sha-<kurz>`.
+3. Im Stack-Editor den Tag aendern und „Update the stack“ waehlen.
+4. Pruefen: `GET /healthz` liefert 200, im Log steht `health check finished reachable=… routes=…`, der Container laeuft mit dem neuen Image und ohne Neustarts.
+
+Rollback: denselben Weg mit dem notierten Tag. Fuer einen Wechsel hinter die Umstellung auf den Nicht-Root-Nutzer gilt zusaetzlich der Abschnitt zur Container-Haertung unten.
+
+Stolperfallen aus dem Betrieb:
+
+- **„Re-pull image“ gilt fuer den ganzen Stack.** Enthaelt der Stack Images, die nur lokal existieren (auf dem Host gebaut, ohne Registry), bricht das Update mit `pull access denied` ab und aendert nichts. Dann das neue Gateway-Image wie in Schritt 2 vorher von Hand ziehen und den Stack ohne Re-pull aktualisieren. Sauberer ist es, lokal gebaute Images in eine Registry zu schieben.
+- **Ein Stack-Update kann alle Container des Stacks neu erstellen**, nicht nur den geaenderten Dienst. Liegen die MCP-Server im selben Stack wie der Gateway, sind sie beim Update fuer einige Sekunden weg. Laufende MCP-Sitzungen der Clients brechen dabei ab. Ein `docker compose up -d --no-deps mcp-oauth-gateway` gibt es in Portainer nicht; wer nur den Gateway tauschen will, legt ihn in einen eigenen Stack.
+- **Portainer nicht ueber den Gateway umbauen.** Laeuft ein Portainer-MCP-Server als Route hinter diesem Gateway, reisst ein Stack-Update ueber diese Route die eigene Verbindung mitten im Aufruf ab (der Gateway oder der Reverse Proxy davor wird gerade neu erstellt). Den Stack des Gateways und den des Reverse Proxys deshalb in der Portainer-Oberflaeche oder direkt gegen die Portainer-API aendern, nicht ueber die MCP-Route.
+- **Secrets nicht als Stack-Variablen.** Stack-Variablen stehen im Klartext in Portainer und in `docker inspect`. Upstream-Bearer deshalb aus einer Datei lesen lassen, siehe [Upstream Bearer aus einer Secrets-Datei](#upstream-bearer-aus-einer-secrets-datei). Master-Key und Bootstrap-Passwort liest der Gateway nur aus der Umgebung; wer sie aus Portainer heraushalten will, setzt sie ueber eine `env_file` mit absolutem Pfad (bleibt in `docker inspect` sichtbar) oder ueber ein Wrapper-Skript als Entrypoint, das die Datei erst beim Start einliest.
+
+Die Befehle im naechsten Abschnitt nennen `docker compose`. Im Stack entspricht `docker compose stop <dienst>` dem Stoppen des Containers in Portainer und `docker compose up -d` dem Stack-Update; `chown` und `chmod` laufen weiter auf dem Host.
 
 ### Container-Haertung
 
@@ -587,4 +614,4 @@ Unterstuetzte Werte:
 
 ## Beispielroute
 
-Siehe [routes.example.yaml](/Volumes/ssd-data/Docker/mcp-oauth-gateway/routes.example.yaml).
+Siehe [routes.example.yaml](routes.example.yaml).
