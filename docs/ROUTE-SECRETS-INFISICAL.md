@@ -42,7 +42,7 @@ services:
 
 1. Wert in Infisical ändern.
 2. Agent schreibt die Datei beim nächsten Abfrageintervall (oder sofort nach einem Agent-Neustart). Das Gateway übernimmt nach höchstens zwei Reload-Intervallen.
-3. Den MCP-Server, der den Wert ebenfalls nutzt, neu erstellen (`docker compose up -d --force-recreate <dienst>`; in einem Portainer-Stack den Container über „Recreate“ neu erstellen oder den Stack aktualisieren), weil `env_file` nur beim Erstellen gelesen wird. Liest der Dienst die Datei erst beim Start selbst ein (Wrapper-Skript als Entrypoint), reicht ein Neustart des Containers.
+3. Den MCP-Server, der den Wert ebenfalls nutzt, neu erstellen (`docker compose up -d --force-recreate <dienst>`; in einem Portainer-Stack den Stack neu deployen, nicht den einzelnen Container über „Recreate“ neu erstellen: das übernimmt die schon aufgelöste Umgebung des alten Containers und liest die Datei nicht neu), weil `env_file` nur beim Erstellen gelesen wird. Liest der Dienst die Datei erst beim Start selbst ein (Wrapper-Skript als Entrypoint), reicht ein Neustart des Containers.
 
 Zwischen Schritt 2 und 3 antwortet der Upstream für einige Sekunden mit 401.
 
