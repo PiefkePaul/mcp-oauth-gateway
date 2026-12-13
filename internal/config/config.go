@@ -141,6 +141,12 @@ type Route struct {
 	// holds this route's upstream bearer. Empty means the name derived
 	// from the route id, see UpstreamBearerSecretKey.
 	UpstreamBearerKey string `yaml:"upstream_bearer_key,omitempty"`
+	// ClientUpstreamBearerKeys picks the upstream bearer by the OAuth client
+	// the caller signed in with, so one route can forward each agent (Claude,
+	// Codex, ...) with its own upstream account. First matching rule wins.
+	// With rules set, a caller that matches none of them, or whose entry is
+	// missing from the route secrets file, is not forwarded at all.
+	ClientUpstreamBearerKeys []RouteClientBearer `yaml:"client_upstream_bearer_keys,omitempty"`
 	// UpstreamOAuth makes the gateway an OAuth client of the upstream: every
 	// gateway user connects their own account there and the gateway sends
 	// that user's access token. Only for HTTP routes.
@@ -163,6 +169,22 @@ const (
 	OpenAPISessionPooled     = "pooled"
 	OpenAPISessionPerRequest = "per_request"
 )
+
+// RouteClientBearer maps OAuth clients to an entry of the route secrets
+// file. Exactly one of RedirectHost and ClientName is set.
+//
+// RedirectHost matches a client whose redirect URIs are all https URLs on
+// exactly this host (e.g. "claude.ai", "chatgpt.com"); only that host can
+// receive the authorization codes, so it cannot be claimed by another
+// client. ClientName matches the registered client_name (case-insensitive),
+// meant for local clients with localhost redirects (e.g. "Claude Code").
+// A client chooses its own name, so a name rule only separates clients that
+// the gateway user has signed in and consented with anyway.
+type RouteClientBearer struct {
+	RedirectHost string `yaml:"redirect_host,omitempty"`
+	ClientName   string `yaml:"client_name,omitempty"`
+	Key          string `yaml:"key"`
+}
 
 // RouteUpstreamOAuth configures OAuth towards an upstream that is itself
 // an OAuth protected MCP server, e.g. a hosted one. Endpoints are found by
@@ -268,6 +290,44 @@ func (r Route) UpstreamBearerSecretKey() string {
 	return deriveSecretKey(r.ID)
 }
 
+// ClientUpstreamBearerSecretKey returns the route secrets file entry for an
+// OAuth client with the given name and redirect URIs. configured reports
+// whether the route uses client rules at all, matched whether one applied.
+func (r Route) ClientUpstreamBearerSecretKey(clientName string, redirectURIs []string) (key string, configured, matched bool) {
+	if len(r.ClientUpstreamBearerKeys) == 0 {
+		return "", false, false
+	}
+	for _, rule := range r.ClientUpstreamBearerKeys {
+		switch {
+		case rule.RedirectHost != "":
+			if redirectURIsAllOnHTTPSHost(redirectURIs, rule.RedirectHost) {
+				return rule.Key, true, true
+			}
+		case rule.ClientName != "":
+			if strings.EqualFold(strings.TrimSpace(clientName), rule.ClientName) {
+				return rule.Key, true, true
+			}
+		}
+	}
+	return "", true, false
+}
+
+func redirectURIsAllOnHTTPSHost(redirectURIs []string, host string) bool {
+	if len(redirectURIs) == 0 {
+		return false
+	}
+	for _, raw := range redirectURIs {
+		parsed, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Port() != "" {
+			return false
+		}
+		if !strings.EqualFold(parsed.Hostname(), host) {
+			return false
+		}
+	}
+	return true
+}
+
 func deriveSecretKey(routeID string) string {
 	var b strings.Builder
 	for _, c := range strings.ToUpper(strings.TrimSpace(routeID)) {
@@ -278,6 +338,13 @@ func deriveSecretKey(routeID string) string {
 		}
 	}
 	return b.String()
+}
+
+func validRedirectHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/:@ ") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	return host != "localhost" && !strings.HasSuffix(host, ".localhost")
 }
 
 func validSecretKey(key string) bool {
@@ -585,6 +652,13 @@ func ValidateRouteSecretKeys(routes []Route) error {
 		}
 		seen[key] = route.ID
 	}
+	for _, route := range routes {
+		for _, rule := range route.ClientUpstreamBearerKeys {
+			if other, exists := seen[rule.Key]; exists {
+				return fmt.Errorf("route %q uses %q in client_upstream_bearer_keys, which is the route secrets key of route %q", route.ID, rule.Key, other)
+			}
+		}
+	}
 	return nil
 }
 
@@ -606,6 +680,28 @@ func normalizeRoute(route *Route) error {
 	route.UpstreamBearerKey = strings.TrimSpace(route.UpstreamBearerKey)
 	if route.UpstreamBearerKey != "" && !validSecretKey(route.UpstreamBearerKey) {
 		return fmt.Errorf("route %q upstream_bearer_key may only contain A-Z, 0-9 and '_'", route.ID)
+	}
+
+	if len(route.ClientUpstreamBearerKeys) > 0 {
+		rules := make([]RouteClientBearer, 0, len(route.ClientUpstreamBearerKeys))
+		for i, rule := range route.ClientUpstreamBearerKeys {
+			rule.RedirectHost = strings.ToLower(strings.TrimSpace(rule.RedirectHost))
+			rule.ClientName = strings.TrimSpace(rule.ClientName)
+			rule.Key = strings.TrimSpace(rule.Key)
+			if (rule.RedirectHost == "") == (rule.ClientName == "") {
+				return fmt.Errorf("route %q client_upstream_bearer_keys[%d] needs exactly one of redirect_host and client_name", route.ID, i)
+			}
+			if rule.RedirectHost != "" && !validRedirectHost(rule.RedirectHost) {
+				return fmt.Errorf("route %q client_upstream_bearer_keys[%d] redirect_host must be a bare host name such as claude.ai", route.ID, i)
+			}
+			if !validSecretKey(rule.Key) {
+				return fmt.Errorf("route %q client_upstream_bearer_keys[%d] key may only contain A-Z, 0-9 and '_'", route.ID, i)
+			}
+			rules = append(rules, rule)
+		}
+		route.ClientUpstreamBearerKeys = rules
+	} else {
+		route.ClientUpstreamBearerKeys = nil
 	}
 
 	route.Transport = strings.ToLower(strings.TrimSpace(route.Transport))

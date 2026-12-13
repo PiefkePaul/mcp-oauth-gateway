@@ -389,10 +389,13 @@ func (s *Server) handleAdminRouteSave(w http.ResponseWriter, r *http.Request) {
 }
 
 // preserveRouteFieldsNotInForm carries over settings the route editor does
-// not show, so saving a route does not silently drop them: the STDIO
-// installer's secret references and managed deployment metadata. They are
-// kept only while the transport stays the same.
+// not show, so saving a route does not silently drop them: the client rules
+// for upstream bearers (always), the STDIO installer's secret references and
+// managed deployment metadata (only while the transport stays the same).
 func preserveRouteFieldsNotInForm(existing config.Route, route *config.Route) {
+	if len(route.ClientUpstreamBearerKeys) == 0 && len(existing.ClientUpstreamBearerKeys) != 0 {
+		route.ClientUpstreamBearerKeys = append([]config.RouteClientBearer(nil), existing.ClientUpstreamBearerKeys...)
+	}
 	if existing.Transport != route.Transport {
 		return
 	}
