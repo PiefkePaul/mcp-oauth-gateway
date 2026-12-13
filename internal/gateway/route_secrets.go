@@ -159,7 +159,7 @@ func (s *Server) resolveClientUpstreamBearer(route config.Route, identity *auth.
 		s.logClientWithoutBearer(route, "", nil, "no OAuth client")
 		return "", bearerSourceMissing
 	}
-	key, _, matched := route.ClientUpstreamBearerSecretKey(info.Name, info.RedirectURIs)
+	key, _, matched := route.ClientUpstreamBearerSecretKey(info.RedirectURIs)
 	if !matched {
 		s.logClientWithoutBearer(route, info.Name, info.RedirectURIs, "no client_upstream_bearer_keys rule matches")
 		return "", bearerSourceMissing

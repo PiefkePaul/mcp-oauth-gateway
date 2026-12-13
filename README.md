@@ -503,7 +503,7 @@ Nicht aus der Datei gespeist werden bisher `forward_headers`, `openapi.headers` 
 
 ### Bearer je OAuth-Client (eine Route fuer mehrere Agenten)
 
-Mit `client_upstream_bearer_keys` waehlt eine Route den Upstream-Bearer danach, **mit welchem OAuth-Client** sich der Aufrufer angemeldet hat. So kann eine einzige Route (z. B. ein Gitea-MCP) Claude und Codex mit ihrem jeweils eigenen Upstream-Konto weiterleiten, ohne eigene Gateway-Konten je Agent:
+Mit `client_upstream_bearer_keys` waehlt eine Route den Upstream-Bearer danach, **mit welchem OAuth-Client** (erkannt an seinem Redirect-Host) sich der Aufrufer angemeldet hat. So kann eine einzige Route (z. B. ein Gitea-MCP) Claude und Codex mit ihrem jeweils eigenen Upstream-Konto weiterleiten, ohne eigene Gateway-Konten je Agent:
 
 ```yaml
 - id: gitea
@@ -514,13 +514,12 @@ Mit `client_upstream_bearer_keys` waehlt eine Route den Upstream-Bearer danach, 
       key: GITEA_AGENT_CLAUDE
     - redirect_host: chatgpt.com    # ChatGPT/Codex-Connector
       key: GITEA_AGENT_CODEX
-    - client_name: Claude Code      # lokale Clients (localhost-Redirect)
-      key: GITEA_AGENT_CLAUDE
 ```
 
-- Je Regel genau eins von `redirect_host` oder `client_name`, dazu `key` (Eintrag der Secrets-Datei). Die erste passende Regel gilt.
+- Je Regel `redirect_host` und `key` (Eintrag der Secrets-Datei). Die erste passende Regel gilt.
 - `redirect_host` passt nur, wenn **alle** registrierten Redirect-URIs des Clients `https` auf genau diesem Host sind (keine Subdomains, kein Port, keine Zugangsdaten in der URL). Nur dieser Host bekommt die Autorisierungscodes, ein anderer Client kann ihn also nicht vorgeben.
-- `client_name` vergleicht den registrierten `client_name` ohne Gross-/Kleinschreibung. Der Name ist eine Selbstauskunft des Clients; er trennt nur Clients, mit denen sich ein Gateway-Nutzer ohnehin angemeldet und zugestimmt hat. Fuer Clients mit festem Web-Redirect immer `redirect_host` nehmen.
+- Aendert ein Client seine Redirect-URIs oder seinen Namen nachtraeglich (RFC 7592, `PUT /register/{id}`), widerruft der Gateway alle Codes und Tokens dieses Clients. Eine Regel gilt also immer fuer die Redirect-URIs, unter denen die Anmeldung erteilt wurde.
+- Bewusst gibt es keine Regel nach `client_name`: Der Name ist eine Selbstauskunft und trennt keine Agenten. Lokale Clients mit localhost-Redirect (Claude Code, Codex CLI) passen auf keine Regel und werden nicht weitergeleitet; sie nutzen ihren eigenen Zugang (z. B. Gitea-Token des Geraets).
 - **Fail closed:** Hat eine Route Regeln, wird ein Aufrufer, auf den keine Regel passt (auch persoenliche Tokens ohne OAuth-Client) oder dessen Eintrag in der Datei fehlt, mit `503 upstream_bearer_missing` beantwortet, unabhaengig vom Strict-Modus. Es gibt keinen Rueckfall auf den gemeinsamen Bearer der Route. Das Log nennt dann Client-Name und Redirect-Hosts (nie Werte), damit sich eine Regel ergaenzen laesst.
 - Die Werte kommen nur aus der Secrets-Datei und wirken nach einer Rotation ohne Neustart. Ein `key` darf nicht der Schluessel einer anderen Route sein.
 - Das Routen-Formular im Dashboard zeigt die Regeln nicht, behaelt sie beim Speichern aber bei. Gepflegt werden sie in `routes.yaml`.

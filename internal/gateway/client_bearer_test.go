@@ -50,8 +50,6 @@ func clientRulesFixture(t *testing.T, content string) routeSecretsFixture {
 	routes[0].ClientUpstreamBearerKeys = []config.RouteClientBearer{
 		{RedirectHost: "claude.ai", Key: "GITEA_AGENT_CLAUDE"},
 		{RedirectHost: "chatgpt.com", Key: "GITEA_AGENT_CODEX"},
-		{ClientName: "Claude Code", Key: "GITEA_AGENT_CLAUDE"},
-		{ClientName: "Codex", Key: "GITEA_AGENT_CODEX"},
 	}
 	if err := config.NormalizeRoute(&routes[0]); err != nil {
 		t.Fatal(err)
@@ -73,8 +71,8 @@ func TestClientRulesPickTheBearerPerClient(t *testing.T) {
 	}{
 		{"claude.ai", "Claude", []string{"https://claude.ai/api/mcp/auth_callback"}, claudeBearer, bearerSourceClient},
 		{"chatgpt", "ChatGPT", []string{"https://chatgpt.com/connector_platform_oauth_redirect"}, codexBearer, bearerSourceClient},
-		{"claude code", "claude code", []string{"http://localhost:53682/callback"}, claudeBearer, bearerSourceClient},
-		{"codex cli", "Codex", []string{"http://127.0.0.1:1455/auth/callback"}, codexBearer, bearerSourceClient},
+		{"a name is no identity", "Claude", []string{"http://localhost:53682/callback"}, "", bearerSourceMissing},
+		{"local cli gets nothing", "Codex", []string{"http://127.0.0.1:1455/auth/callback"}, "", bearerSourceMissing},
 		{"mixed redirects do not match the host rule", "Other", []string{"https://claude.ai/cb", "https://evil.example/cb"}, "", bearerSourceMissing},
 		{"subdomain does not match", "Other", []string{"https://x.claude.ai/cb"}, "", bearerSourceMissing},
 		{"unknown client gets nothing, not the shared bearer", "Some Tool", []string{"https://tool.example/cb"}, "", bearerSourceMissing},

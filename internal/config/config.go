@@ -143,7 +143,8 @@ type Route struct {
 	UpstreamBearerKey string `yaml:"upstream_bearer_key,omitempty"`
 	// ClientUpstreamBearerKeys picks the upstream bearer by the OAuth client
 	// the caller signed in with, so one route can forward each agent (Claude,
-	// Codex, ...) with its own upstream account. First matching rule wins.
+	// Codex, ...) with its own upstream account, by the client's redirect
+	// host. First matching rule wins.
 	// With rules set, a caller that matches none of them, or whose entry is
 	// missing from the route secrets file, is not forwarded at all.
 	ClientUpstreamBearerKeys []RouteClientBearer `yaml:"client_upstream_bearer_keys,omitempty"`
@@ -171,18 +172,15 @@ const (
 )
 
 // RouteClientBearer maps OAuth clients to an entry of the route secrets
-// file. Exactly one of RedirectHost and ClientName is set.
-//
-// RedirectHost matches a client whose redirect URIs are all https URLs on
-// exactly this host (e.g. "claude.ai", "chatgpt.com"); only that host can
-// receive the authorization codes, so it cannot be claimed by another
-// client. ClientName matches the registered client_name (case-insensitive),
-// meant for local clients with localhost redirects (e.g. "Claude Code").
-// A client chooses its own name, so a name rule only separates clients that
-// the gateway user has signed in and consented with anyway.
+// file. RedirectHost matches a client whose redirect URIs are all https
+// URLs on exactly this host (e.g. "claude.ai", "chatgpt.com"): only that
+// host receives the authorization codes, so another client cannot claim
+// it. A client that later changes its redirect URIs loses all its grants
+// (see auth.Manager), so a rule always applies to the URIs the grant was
+// issued under. There is deliberately no rule by client_name: a name is the
+// client's own claim and cannot tell agents apart.
 type RouteClientBearer struct {
-	RedirectHost string `yaml:"redirect_host,omitempty"`
-	ClientName   string `yaml:"client_name,omitempty"`
+	RedirectHost string `yaml:"redirect_host"`
 	Key          string `yaml:"key"`
 }
 
@@ -291,22 +289,15 @@ func (r Route) UpstreamBearerSecretKey() string {
 }
 
 // ClientUpstreamBearerSecretKey returns the route secrets file entry for an
-// OAuth client with the given name and redirect URIs. configured reports
-// whether the route uses client rules at all, matched whether one applied.
-func (r Route) ClientUpstreamBearerSecretKey(clientName string, redirectURIs []string) (key string, configured, matched bool) {
+// OAuth client with the given redirect URIs. configured reports whether the
+// route uses client rules at all, matched whether one applied.
+func (r Route) ClientUpstreamBearerSecretKey(redirectURIs []string) (key string, configured, matched bool) {
 	if len(r.ClientUpstreamBearerKeys) == 0 {
 		return "", false, false
 	}
 	for _, rule := range r.ClientUpstreamBearerKeys {
-		switch {
-		case rule.RedirectHost != "":
-			if redirectURIsAllOnHTTPSHost(redirectURIs, rule.RedirectHost) {
-				return rule.Key, true, true
-			}
-		case rule.ClientName != "":
-			if strings.EqualFold(strings.TrimSpace(clientName), rule.ClientName) {
-				return rule.Key, true, true
-			}
+		if redirectURIsAllOnHTTPSHost(redirectURIs, rule.RedirectHost) {
+			return rule.Key, true, true
 		}
 	}
 	return "", true, false
@@ -686,12 +677,8 @@ func normalizeRoute(route *Route) error {
 		rules := make([]RouteClientBearer, 0, len(route.ClientUpstreamBearerKeys))
 		for i, rule := range route.ClientUpstreamBearerKeys {
 			rule.RedirectHost = strings.ToLower(strings.TrimSpace(rule.RedirectHost))
-			rule.ClientName = strings.TrimSpace(rule.ClientName)
 			rule.Key = strings.TrimSpace(rule.Key)
-			if (rule.RedirectHost == "") == (rule.ClientName == "") {
-				return fmt.Errorf("route %q client_upstream_bearer_keys[%d] needs exactly one of redirect_host and client_name", route.ID, i)
-			}
-			if rule.RedirectHost != "" && !validRedirectHost(rule.RedirectHost) {
+			if !validRedirectHost(rule.RedirectHost) {
 				return fmt.Errorf("route %q client_upstream_bearer_keys[%d] redirect_host must be a bare host name such as claude.ai", route.ID, i)
 			}
 			if !validSecretKey(rule.Key) {
