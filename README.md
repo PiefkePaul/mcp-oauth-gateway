@@ -490,7 +490,7 @@ GERMAN_LEGAL_MCP='wert'
 
 - Der Schluessel ist die Route-ID in Grossbuchstaben, jedes Zeichen ausser `A-Z` und `0-9` wird zu `_` (`german-legal-mcp` wird `GERMAN_LEGAL_MCP`). Mit `upstream_bearer_key` in der Route (oder im Admin-Formular) laesst sich ein anderer Name festlegen. Zwei Routen mit demselben Schluessel lehnt der Gateway ab.
 - Erlaubt sind `KEY='wert'`, `KEY="wert"` und `KEY=wert`, Leerzeilen und `#`-Zeilen. Werte in Anfuehrungszeichen werden woertlich genommen. Ein leerer Wert zaehlt als fehlend.
-- Reihenfolge je Anfrage: bei Routen mit `client_upstream_bearer_keys` nur der Eintrag des OAuth-Clients (siehe unten), sonst eigener Bearer des Nutzers, dann die Datei, dann der im Gateway gespeicherte Bearer der Route.
+- Reihenfolge je Anfrage: eigener Bearer des Nutzers, dann die Datei, dann der im Gateway gespeicherte Bearer der Route.
 - Die Datei wird alle `MCP_GATEWAY_ROUTE_SECRETS_RELOAD` geprueft (Vergleich ueber den Inhalt). Ein neuer Inhalt gilt, sobald zwei Pruefungen nacheinander denselben Inhalt lesen; so wird keine halb geschriebene Datei uebernommen. Ein neuer Wert wirkt damit nach hoechstens zwei Intervallen, ohne Neustart. `SIGHUP` laedt sofort.
 - Ist die Datei nicht lesbar oder fehlerhaft, bleibt der letzte gute Stand. Das Log nennt die Zeilennummer und die Namen der geaenderten Schluessel, nie Werte.
 - `MCP_GATEWAY_ROUTE_SECRETS_STRICT=true`: Der im Gateway gespeicherte Bearer der Route wird nicht mehr gesendet. Eine Route, die noch einen gespeicherten Bearer oder ein `upstream_bearer_key` hat, deren Schluessel aber in der Datei fehlt, wird mit `503 upstream_bearer_missing` beantwortet und nicht weitergeleitet. Routen, die nie einen Upstream-Bearer hatten, sind nicht betroffen.
@@ -500,29 +500,6 @@ GERMAN_LEGAL_MCP='wert'
 - Rueckweg: `MCP_GATEWAY_ROUTE_SECRETS_FILE` leeren, dann gilt wieder nur der gespeicherte Bearer. Gespeicherte Werte bleiben erhalten, bis sie bewusst geloescht werden.
 
 Nicht aus der Datei gespeist werden bisher `forward_headers`, `openapi.headers` und `stdio.env`.
-
-### Bearer je OAuth-Client (eine Route fuer mehrere Agenten)
-
-Mit `client_upstream_bearer_keys` waehlt eine Route den Upstream-Bearer danach, **mit welchem OAuth-Client** (erkannt an seinem Redirect-Host) sich der Aufrufer angemeldet hat. So kann eine einzige Route (z. B. ein Gitea-MCP) Claude und Codex mit ihrem jeweils eigenen Upstream-Konto weiterleiten, ohne eigene Gateway-Konten je Agent:
-
-```yaml
-- id: gitea
-  path_prefix: /gitea
-  upstream: http://gitea-mcp:8080
-  client_upstream_bearer_keys:
-    - redirect_host: claude.ai      # claude.ai-Connector
-      key: GITEA_AGENT_CLAUDE
-    - redirect_host: chatgpt.com    # ChatGPT/Codex-Connector
-      key: GITEA_AGENT_CODEX
-```
-
-- Je Regel `redirect_host` und `key` (Eintrag der Secrets-Datei). Die erste passende Regel gilt.
-- `redirect_host` passt nur, wenn **alle** registrierten Redirect-URIs des Clients `https` auf genau diesem Host sind (keine Subdomains, kein Port, keine Zugangsdaten in der URL). Nur dieser Host bekommt die Autorisierungscodes, ein anderer Client kann ihn also nicht vorgeben.
-- Aendert ein Client seine Redirect-URIs oder seinen Namen nachtraeglich (RFC 7592, `PUT /register/{id}`), widerruft der Gateway alle Codes und Tokens dieses Clients. Eine Regel gilt also immer fuer die Redirect-URIs, unter denen die Anmeldung erteilt wurde.
-- Bewusst gibt es keine Regel nach `client_name`: Der Name ist eine Selbstauskunft und trennt keine Agenten. Lokale Clients mit localhost-Redirect (Claude Code, Codex CLI) passen auf keine Regel und werden nicht weitergeleitet; sie nutzen ihren eigenen Zugang (z. B. Gitea-Token des Geraets).
-- **Fail closed:** Hat eine Route Regeln, wird ein Aufrufer, auf den keine Regel passt (auch persoenliche Tokens ohne OAuth-Client) oder dessen Eintrag in der Datei fehlt, mit `503 upstream_bearer_missing` beantwortet, unabhaengig vom Strict-Modus. Es gibt keinen Rueckfall auf den gemeinsamen Bearer der Route. Das Log nennt dann Client-Name und Redirect-Hosts (nie Werte), damit sich eine Regel ergaenzen laesst.
-- Die Werte kommen nur aus der Secrets-Datei und wirken nach einer Rotation ohne Neustart. Ein `key` darf nicht der Schluessel einer anderen Route sein.
-- Das Routen-Formular im Dashboard zeigt die Regeln nicht, behaelt sie beim Speichern aber bei. Gepflegt werden sie in `routes.yaml`.
 
 ## Open WebUI Hinweise
 
