@@ -1412,6 +1412,12 @@ func (m *Manager) updateClientRegistration(clientID, authorizationHeader string,
 		return nil, ErrInvalidClient
 	}
 
+	// Routes may choose a client's upstream identity by its redirect URIs
+	// (client_upstream_bearer_keys). A client that changes them, or its
+	// name, must not keep tokens that were granted under the old values:
+	// it signs in again and the new values apply from then on.
+	identityChanged := client.Name != metadata.Name || !slices.Equal(client.RedirectURIs, metadata.RedirectURIs)
+
 	secret := client.Secret
 	if client.TokenEndpointAuthMethod != metadata.TokenEndpointAuthMethod {
 		secret = clientSecretForAuthMethod(metadata.TokenEndpointAuthMethod)
@@ -1433,6 +1439,14 @@ func (m *Manager) updateClientRegistration(clientID, authorizationHeader string,
 	client.SoftwareVersion = metadata.SoftwareVersion
 	client.UpdatedAt = now.Unix()
 
+	if identityChanged {
+		m.revokeClientGrantsLocked(clientID)
+		log.Printf("oauth client updated client_id=%s: name or redirect_uris changed, existing grants revoked", clientID)
+		if err := m.saveAndNotifyLocked(); err != nil {
+			return nil, err
+		}
+		return client, nil
+	}
 	if err := m.saveLocked(); err != nil {
 		return nil, err
 	}
@@ -1459,6 +1473,13 @@ func (m *Manager) deleteClientRegistration(clientID, authorizationHeader string)
 	}
 
 	delete(m.data.Clients, clientID)
+	m.revokeClientGrantsLocked(clientID)
+	return m.saveAndNotifyLocked()
+}
+
+// revokeClientGrantsLocked drops every authorization code, access token and
+// refresh token issued to the client.
+func (m *Manager) revokeClientGrantsLocked(clientID string) {
 	for code, record := range m.data.AuthCodes {
 		if record.ClientID == clientID {
 			delete(m.data.AuthCodes, code)
@@ -1474,7 +1495,6 @@ func (m *Manager) deleteClientRegistration(clientID, authorizationHeader string)
 			delete(m.data.RefreshTokens, token)
 		}
 	}
-	return m.saveAndNotifyLocked()
 }
 
 func supportedTokenEndpointAuthMethod(method string) bool {
