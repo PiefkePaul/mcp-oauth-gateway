@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -19,18 +18,11 @@ const (
 	bearerSourceFile    = "file"    // the route secrets file
 	bearerSourceStore   = "store"   // the route's bearer from the auth store
 	bearerSourceMissing = "missing" // strict mode: expected in the file, not there
-	bearerSourceClient  = "client"  // the caller's OAuth client entry of the file (client_upstream_bearer_keys)
 )
 
 // resolveUpstreamBearer picks the bearer the gateway sends to a route's
-// upstream. Order: the caller's OAuth client entry of the route secrets
-// file (client_upstream_bearer_keys), the user's own bearer, the route
-// secrets file, the route's bearer in the auth store.
-//
-// A route with client rules forwards a caller only with the bearer of its
-// matching rule: no match, or the entry missing from the file, gives
-// bearerSourceMissing in every mode. Falling back to a shared bearer could
-// hand one agent another agent's upstream account.
+// upstream. Order: the user's own bearer, the route secrets file, the
+// route's bearer in the auth store.
 //
 // In strict mode the auth store's route bearer is never sent. A route that
 // still has one stored, or that names its key with upstream_bearer_key, is
@@ -38,9 +30,6 @@ const (
 // bearerSourceMissing and the request must not be forwarded. Routes that
 // never had an upstream bearer are not affected by strict mode.
 func (s *Server) resolveUpstreamBearer(route config.Route, identity *auth.Identity) (token, source string) {
-	if identity != nil && len(route.ClientUpstreamBearerKeys) > 0 {
-		return s.resolveClientUpstreamBearer(route, identity)
-	}
 	if token, ok := s.authManager.RouteUserUpstreamBearer(route.ID, identity); ok {
 		return token, bearerSourceUser
 	}
@@ -151,46 +140,4 @@ func (s *Server) routeSecretsHint(routeID, explicitKey string) string {
 		return fmt.Sprintf("%s in %s", key, s.routeSecrets.Path())
 	}
 	return strings.NewReplacer("{route_id}", routeID, "{key}", key).Replace(hint)
-}
-
-func (s *Server) resolveClientUpstreamBearer(route config.Route, identity *auth.Identity) (string, string) {
-	info, known := s.authManager.OAuthClientInfo(identity.ClientID)
-	if !known {
-		s.logClientWithoutBearer(route, "", nil, "no OAuth client")
-		return "", bearerSourceMissing
-	}
-	key, _, matched := route.ClientUpstreamBearerSecretKey(info.RedirectURIs)
-	if !matched {
-		s.logClientWithoutBearer(route, info.Name, info.RedirectURIs, "no client_upstream_bearer_keys rule matches")
-		return "", bearerSourceMissing
-	}
-	if token, ok := s.routeSecrets.Lookup(key); ok {
-		return token, bearerSourceClient
-	}
-	s.logClientWithoutBearer(route, info.Name, info.RedirectURIs, "key "+key+" is not in the route secrets file")
-	return "", bearerSourceMissing
-}
-
-// logClientWithoutBearer says, at most once per route, client and minute,
-// why a caller was not forwarded: the client name and redirect hosts are
-// what an admin needs to add a rule. No secret values are logged.
-func (s *Server) logClientWithoutBearer(route config.Route, clientName string, redirectURIs []string, reason string) {
-	hosts := make([]string, 0, len(redirectURIs))
-	for _, raw := range redirectURIs {
-		if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
-			hosts = append(hosts, parsed.Scheme+"://"+parsed.Host)
-		}
-	}
-	logKey := route.ID + "\x00client\x00" + clientName + "\x00" + strings.Join(hosts, ",")
-	now := time.Now()
-	s.missingBearerMu.Lock()
-	defer s.missingBearerMu.Unlock()
-	if last, ok := s.missingBearerLogged[logKey]; ok && now.Sub(last) < time.Minute {
-		return
-	}
-	if s.missingBearerLogged == nil {
-		s.missingBearerLogged = map[string]time.Time{}
-	}
-	s.missingBearerLogged[logKey] = now
-	log.Printf("gateway does not forward route=%s client_name=%q redirect_hosts=%q: %s", route.ID, clientName, strings.Join(hosts, ","), reason)
 }

@@ -991,25 +991,3 @@ func stringsContainsAt(value string) bool {
 	}
 	return false
 }
-
-// ClientInfo is what a route may use to tell OAuth clients apart.
-type ClientInfo struct {
-	Name         string
-	RedirectURIs []string
-}
-
-// OAuthClientInfo returns the registered name and redirect URIs of an OAuth
-// client, or false if the client is unknown.
-func (m *Manager) OAuthClientInfo(clientID string) (ClientInfo, bool) {
-	clientID = strings.TrimSpace(clientID)
-	if clientID == "" {
-		return ClientInfo{}, false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	client, ok := m.data.Clients[clientID]
-	if !ok || client == nil {
-		return ClientInfo{}, false
-	}
-	return ClientInfo{Name: client.Name, RedirectURIs: append([]string(nil), client.RedirectURIs...)}, true
-}
