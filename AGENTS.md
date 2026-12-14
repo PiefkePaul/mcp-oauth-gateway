@@ -11,12 +11,12 @@ Ab sofort wird jedes Repo über ein Gitea-Projekt **„Board“** und Milestones
 
 0. **Einrichten, falls noch nicht da:** Gibt es im Repo noch kein Projekt „Board“, legt die erste Sitzung, die hier arbeitet, es an: Repo-Projekt „Board“ mit den Spalten Backlog, Bereit, In Arbeit, Review, Erledigt. Dann alle offenen Issues (und PRs ohne Issue) in die passende Spalte legen, fehlende Labels (siehe unten) anlegen und für die erkennbaren Ziele des Repos Milestones anlegen. Ergebnis kurz als Issue-Kommentar oder neues Issue `typ/doku` festhalten.
 1. **Zu Beginn:** das Board und die offenen Milestones lesen, dazu die dir zugewiesenen Issues. Erst dann loslegen.
-2. **Keine Arbeit ohne Issue:** Für jede Änderung, die mehr als eine Kleinigkeit ist, gibt es ein Issue. Fehlt es, legst du es an (Labels `typ/…` und `prio/…`) und legst es aufs Board. Ein Issue, das du für deine laufende Aufgabe selbst anlegst, weist du dir zu und legst es direkt nach „In Arbeit“. Fremde Issues übernimmst du nur nach der Claim-Regel unten.
+2. **Keine Arbeit ohne Issue:** Für jede Änderung gibt es ein Issue, auch für kleine. Fehlt es, legst du es an (Labels `typ/…` und `prio/…`) und legst es aufs Board. Ein Issue, das du für deine laufende Aufgabe selbst anlegst, weist du dir zu und legst es direkt nach „In Arbeit“. Fremde Issues übernimmst du nur nach der Claim-Regel unten.
 3. **Jedes offene Issue liegt auf dem Board**, in der Spalte, die seinen echten Zustand zeigt:
    - **Backlog**: Idee oder Wunsch, noch nicht klar genug
    - **Bereit**: klar beschrieben, darf übernommen werden
    - **In Arbeit**: jemand ist zugewiesen und arbeitet daran
-   - **Review**: PR offen (die **Issue-Karte** wandert hierher; ein PR kommt nur dann selbst aufs Board, wenn er kein Issue hat)
+   - **Review**: PR offen (die **Issue-Karte** wandert hierher; ein PR kommt nur dann selbst aufs Board, wenn er als Altbestand aus der Zeit vor dieser Regel kein Issue hat)
    - **Erledigt**: gemergt oder geschlossen
    Wer den Zustand ändert, verschiebt die Karte im selben Zug. Verschiebt die Board-Automatik sie schon, prüfst du nur nach.
 4. **Milestones** stehen für echte Ziele (Release, Etappe, Termin). Ein Issue bekommt den Milestone, wenn es für dieses Ziel nötig ist. Erreichte Milestones schließt du, überholte passt du an oder schließt sie mit Kommentar. Leere Milestones auf Vorrat legst du nicht an.
@@ -29,12 +29,12 @@ Für ein großes Vorhaben darf es zusätzlich ein eigenes Projekt geben. Seine I
 |---|---|---|
 | Claude (claude.ai, Claude Code im Web) | `claude` | Gitea-Connector `https://mcp.scholz-cloud.de/gitea/mcp`, erkennt die App automatisch |
 | ChatGPT / Codex (App) | `codex` | derselbe Connector |
-| Codex-Cloud-Aufgaben (Container) | `codex` | Umgebungs-Secret `GITEA_TOKEN`, API `https://git.server-work.de/api/v1` |
+| Codex-Cloud-Aufgaben (Container) | `codex` | Umgebungs-Secret `GITEA_TOKEN`, API `https://git.scholz-cloud.de/api/v1` (Umstellung auf `git.server-work.de` erst mit #36) |
 | Claude Code lokal | `claude` | `~/.config/gitea/claude.env` (Token-Broker) |
 | Codex CLI/App lokal | `codex` | `~/.config/gitea/codex.env` (Token-Broker) |
 | Paul | `PiefkePaul` | – |
 
-Über den Connector laufen Repo-Anlage und Admin-Aktionen unter `PiefkePaul`, Issues, PRs, Kommentare und Reviews unter dem Konto des Agents. Jeder Kommentar und jedes Review beginnt trotzdem mit **`[Claude]`** oder **`[Codex]`**, der PR-Text ebenso in der ersten Textzeile.
+Über den Connector laufen Repo-Anlage und Admin-Aktionen unter `PiefkePaul`, Issues, PRs, Kommentare und Reviews unter dem Konto des Agents. Jeder Kommentar und jedes Review beginnt trotzdem mit **`[Claude]`** oder **`[Codex]`**, der PR-Text ebenso in der ersten Textzeile nach eventuellen festen Zuordnungszeilen.
 
 ### Labels
 - `typ/feature|bug|doku|infra`, `prio/hoch|mittel|niedrig` (je Gruppe genau eins)
