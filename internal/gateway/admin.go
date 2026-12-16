@@ -627,6 +627,33 @@ func (s *Server) upstreamOAuthDisconnectWarning(originalID string, next config.R
 	return fmt.Sprintf("%s. Damit verlieren %d verbundene Nutzer ihre Verbindung zum Dienst und muessen sich neu verbinden.", strings.ToUpper(reason[:1])+reason[1:], count)
 }
 
+// upstreamOAuthImportWarnings lists, for an import that replaces all routes,
+// the routes whose users would lose their upstream OAuth connection: routes
+// that change in a way that ends them, and routes the import leaves out.
+func (s *Server) upstreamOAuthImportWarnings(imported []config.Route) []string {
+	byID := make(map[string]config.Route, len(imported))
+	for _, route := range imported {
+		byID[strings.TrimSpace(route.ID)] = route
+	}
+	warnings := []string{}
+	for _, existing := range s.routesSnapshot() {
+		if !existing.UsesUpstreamOAuth() {
+			continue
+		}
+		next, ok := byID[existing.ID]
+		if !ok {
+			if count := s.authManager.RouteUpstreamOAuthUserCount(existing.ID); count > 0 {
+				warnings = append(warnings, fmt.Sprintf("Route %q fehlt im Import; %d verbundene Nutzer koennen den Dienst dann nicht mehr nutzen.", existing.ID, count))
+			}
+			continue
+		}
+		if warning := s.upstreamOAuthDisconnectWarning(existing.ID, next); warning != "" {
+			warnings = append(warnings, fmt.Sprintf("Route %q: %s", existing.ID, warning))
+		}
+	}
+	return warnings
+}
+
 func upstreamOAuthClientID(route config.Route) string {
 	if route.UpstreamOAuth == nil {
 		return ""
@@ -812,6 +839,11 @@ func (s *Server) handleAdminUserPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// The form's required box is only checked by the browser.
+	if r.FormValue("confirm_password_reset") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Passwort nicht geaendert: Bitte bestaetigen, dass das Passwort dieses Nutzers ueberschrieben werden soll.", http.StatusBadRequest)
+		return
+	}
 	if err := s.authManager.SetUserPassword(strings.TrimSpace(r.FormValue("user_id")), r.FormValue("password")); err != nil {
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
 		return
@@ -1052,6 +1084,16 @@ func (s *Server) handleAdminRoutesImport(w http.ResponseWriter, r *http.Request)
 	routes, err := config.ParseRoutesPayload(payload)
 	if err != nil {
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
+		return
+	}
+	// The form's required box is only checked by the browser.
+	if r.FormValue("confirm_import") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Nicht importiert: Bitte bestaetigen, dass der Import alle vorhandenen Routen ersetzt.", http.StatusBadRequest)
+		return
+	}
+	// Like saving one route: ending users' connections needs its own yes.
+	if warnings := s.upstreamOAuthImportWarnings(routes); len(warnings) > 0 && r.FormValue("confirm_disconnect_users") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Nicht importiert: "+strings.Join(warnings, " ")+" Bitte beim Import zusaetzlich \"Verbindungen beenden\" ankreuzen und erneut importieren.", http.StatusConflict)
 		return
 	}
 	if err := s.replacePersistedRoutes(routes); err != nil {
@@ -2599,6 +2641,10 @@ const adminDashboardTemplate = `
               <label class="confirm-check">
                 <input type="checkbox" name="confirm_import" value="1" required>
                 <span>Ich will <strong>alle {{len .Routes}} vorhandenen Routen</strong> durch den Import ersetzen. Routen, die im Import fehlen, sind danach weg.</span>
+              </label>
+              <label class="confirm-check">
+                <input type="checkbox" name="confirm_disconnect_users" value="1">
+                <span>Verbindungen beenden: auch importieren, wenn Nutzer dadurch ihre Anmeldung bei einem Dienst mit Upstream OAuth verlieren. Ohne diesen Haken lehnt der Gateway einen solchen Import ab.</span>
               </label>
               <button type="submit" class="btn btn-sm btn-danger">Importieren und ersetzen</button>
             </form>

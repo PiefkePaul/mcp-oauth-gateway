@@ -316,9 +316,10 @@ const routeDocsTemplate = `
 <div class="callout" style="margin-bottom:1rem; align-items:center; flex-wrap:wrap;">
   <span>Dieser MCP-Server braucht dein eigenes Konto beim Dienst.
   {{if not .SignedInEmail}}Melde dich an und verbinde es unter &bdquo;Verbundene Dienste&ldquo;.
+  {{else if not .ConnectionsURL}}Dein Konto darf diesen Server nicht nutzen.
   {{else if .UpstreamConnected}}<span class="pill pill-success">Verbunden</span>
   {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}</span>
-  {{if .SignedInEmail}}<a class="btn btn-sm" href="{{.ConnectionsURL}}">{{if .UpstreamConnected}}Verbindung verwalten{{else}}Jetzt verbinden{{end}}</a>{{end}}
+  {{if .ConnectionsURL}}<a class="btn btn-sm" href="{{.ConnectionsURL}}">{{if .UpstreamConnected}}Verbindung verwalten{{else}}Jetzt verbinden{{end}}</a>{{end}}
 </div>
 {{end}}
 <div class="split">
