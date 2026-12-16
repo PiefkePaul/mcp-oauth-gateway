@@ -25,6 +25,9 @@ type upstreamConnectionView struct {
 	Account      string
 	ConnectedAt  string
 	Highlight    bool
+	// LANOnly: the sign-in page of the service is only reachable in its
+	// own network (route with an external origin).
+	LANOnly bool
 }
 
 // upstreamOAuthStatusTexts are the messages the connections page shows for
@@ -94,6 +97,11 @@ func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Reques
 			UpstreamHost: upstreamHost(route),
 			Highlight:    route.ID == highlightRoute,
 		}
+		if external := routeExternalOrigin(route); external != nil {
+			// The address the user signs in at, not the internal one.
+			view.UpstreamHost = external.Host
+			view.LANOnly = true
+		}
 		if token, ok := s.upstreamOAuth.userToken(route, identity.UserID); ok {
 			view.Connected = true
 			view.Account = token.Account
@@ -108,6 +116,7 @@ func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Reques
 		"CSRFToken":     s.authManager.EnsureCSRFToken(w, r),
 		"Connections":   views,
 		"Next":          next,
+		"LANOnlyHint":   upstreamOAuthLANOnlyHintDE,
 	}
 	if message, ok := upstreamOAuthStatusTexts[statusCode]; ok {
 		if message.isError {
@@ -227,7 +236,12 @@ func (s *Server) handleUpstreamCallback(w http.ResponseWriter, r *http.Request) 
 	metadata, err := s.upstreamOAuth.discover(r.Context(), route)
 	if err == nil {
 		iss := query.Get("iss")
-		if (iss != "" || metadata.IssParameterSupported) && normalizeIssuer(iss) != metadata.Issuer {
+		if metadata.ExactIssuer {
+			// Compared as it came, without normalization (RFC 9207).
+			if (iss != "" || metadata.IssParameterSupported) && iss != metadata.Issuer {
+				err = errors.New("the authorization response names another issuer or none")
+			}
+		} else if (iss != "" || metadata.IssParameterSupported) && normalizeIssuer(iss) != metadata.Issuer {
 			err = errors.New("the authorization response names another issuer")
 		}
 	}
@@ -307,7 +321,8 @@ const upstreamConnectionsTemplate = `
         <p class="rrc-desc">
           {{if .Connected}}<span class="pill pill-success">Verbunden</span> seit {{.ConnectedAt}}{{if .Account}} mit <strong>{{.Account}}</strong>{{end}}
           {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}
-        </p>
+        </p>{{if .LANOnly}}
+        <p class="hint">{{$.LANOnlyHint}}</p>{{end}}
         <div class="rrc-actions">
           <form method="post" action="/account/connections/connect">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">

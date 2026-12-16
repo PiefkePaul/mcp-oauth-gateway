@@ -118,6 +118,10 @@ func (s *Server) checkUpstreamOAuthRoute(ctx context.Context, route config.Route
 	s.upstreamOAuth.forgetMetadata(route.ID)
 	start := time.Now()
 	_, err := s.upstreamOAuth.discover(ctx, route)
+	if err == nil {
+		// A confidential client without its secret cannot connect anyone.
+		_, _, err = s.upstreamOAuth.configuredClient(route, "")
+	}
 	result := routeHealth{CheckedAt: time.Now(), Latency: time.Since(start)}
 	if err != nil {
 		result.Status = healthStatusError

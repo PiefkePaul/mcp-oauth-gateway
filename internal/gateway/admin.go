@@ -223,6 +223,12 @@ type routeFormData struct {
 	UpstreamOAuthEnabled  bool
 	UpstreamOAuthScope    string
 	UpstreamOAuthClientID string
+	// Confidential client and external origin, see config.RouteUpstreamOAuth.
+	// Only the name of the secret's key is ever shown, never its value.
+	UpstreamOAuthClientSecretKey    string
+	UpstreamOAuthTokenAuthMethod    string
+	UpstreamOAuthExternalOrigin     string
+	UpstreamOAuthClientSecretStatus string
 	// The following describe the state, they are not submitted.
 	UpstreamOAuthUserCount   int
 	UpstreamOAuthCallbackURL string
@@ -1539,6 +1545,13 @@ func (s *Server) decorateRouteSecretFormData(form *routeFormData) {
 	if route, ok := s.routeByID(routeID); ok {
 		form.UpstreamBearerSource = s.routeBearerSourceLabel(route)
 		form.UpstreamOAuthUserCount = s.authManager.RouteUpstreamOAuthUserCount(route.ID)
+		if key := route.UpstreamOAuthClientSecretKey(); key != "" {
+			if _, ok := s.routeSecrets.Lookup(key); ok {
+				form.UpstreamOAuthClientSecretStatus = key + " ist in der Secrets-Datei vorhanden."
+			} else {
+				form.UpstreamOAuthClientSecretStatus = "Fehlt: " + key + " steht nicht in der Secrets-Datei. Verbinden und Erneuern sind fuer diese Route gesperrt."
+			}
+		}
 		form.UpstreamBearerFromFile = s.routeBearerSource(route) == bearerSourceFile
 		form.UpstreamBearerDerivedKey = config.Route{ID: route.ID}.UpstreamBearerSecretKey()
 	}
@@ -1560,28 +1573,32 @@ func parseRouteForm(r *http.Request) (routeFormData, config.Route, error) {
 		UpstreamOAuthEnabled:  formCheckbox(r, "upstream_oauth_enabled"),
 		UpstreamOAuthScope:    strings.TrimSpace(r.FormValue("upstream_oauth_scope")),
 		UpstreamOAuthClientID: strings.TrimSpace(r.FormValue("upstream_oauth_client_id")),
-		MCPHTTPSessionMode:    strings.TrimSpace(r.FormValue("mcp_http_session_mode")),
-		OpenAPISessionMode:    strings.TrimSpace(r.FormValue("openapi_session_mode")),
-		AccessVisibility:      defaultIfEmpty(strings.TrimSpace(r.FormValue("access_visibility")), "public"),
-		AccessMode:            defaultIfEmpty(strings.TrimSpace(r.FormValue("access_mode")), "public"),
-		AllowedUsers:          valuesFromSelection(r.Form["allowed_users"]),
-		AllowedGroups:         valuesFromSelection(r.Form["allowed_groups"]),
-		DeniedUsers:           valuesFromSelection(r.Form["denied_users"]),
-		DeniedGroups:          valuesFromSelection(r.Form["denied_groups"]),
-		ForwardHeaders:        normalizeMultiline(r.FormValue("forward_headers")),
-		UpstreamEnvironment:   normalizeMultiline(r.FormValue("upstream_environment")),
-		UpstreamBearerToken:   strings.TrimSpace(r.FormValue("upstream_bearer_token")),
-		ClearUpstreamBearer:   formCheckbox(r, "clear_upstream_bearer"),
-		StdioCommand:          strings.TrimSpace(r.FormValue("stdio_command")),
-		StdioArgs:             normalizeMultiline(r.FormValue("stdio_args")),
-		StdioEnv:              normalizeMultiline(r.FormValue("stdio_env")),
-		StdioWorkingDir:       strings.TrimSpace(r.FormValue("stdio_working_dir")),
-		OpenAPISpecPath:       strings.TrimSpace(r.FormValue("openapi_spec_path")),
-		OpenAPISpecURL:        strings.TrimSpace(r.FormValue("openapi_spec_url")),
-		OpenAPIBaseURL:        strings.TrimSpace(r.FormValue("openapi_base_url")),
-		OpenAPIHeaders:        normalizeMultiline(r.FormValue("openapi_headers")),
-		OpenAPITimeoutSeconds: defaultIfEmpty(strings.TrimSpace(r.FormValue("openapi_timeout_seconds")), "30"),
-		Notes:                 strings.TrimSpace(r.FormValue("notes")),
+
+		UpstreamOAuthClientSecretKey: strings.TrimSpace(r.FormValue("upstream_oauth_client_secret_key")),
+		UpstreamOAuthTokenAuthMethod: strings.TrimSpace(r.FormValue("upstream_oauth_token_endpoint_auth_method")),
+		UpstreamOAuthExternalOrigin:  strings.TrimSpace(r.FormValue("upstream_oauth_external_origin")),
+		MCPHTTPSessionMode:           strings.TrimSpace(r.FormValue("mcp_http_session_mode")),
+		OpenAPISessionMode:           strings.TrimSpace(r.FormValue("openapi_session_mode")),
+		AccessVisibility:             defaultIfEmpty(strings.TrimSpace(r.FormValue("access_visibility")), "public"),
+		AccessMode:                   defaultIfEmpty(strings.TrimSpace(r.FormValue("access_mode")), "public"),
+		AllowedUsers:                 valuesFromSelection(r.Form["allowed_users"]),
+		AllowedGroups:                valuesFromSelection(r.Form["allowed_groups"]),
+		DeniedUsers:                  valuesFromSelection(r.Form["denied_users"]),
+		DeniedGroups:                 valuesFromSelection(r.Form["denied_groups"]),
+		ForwardHeaders:               normalizeMultiline(r.FormValue("forward_headers")),
+		UpstreamEnvironment:          normalizeMultiline(r.FormValue("upstream_environment")),
+		UpstreamBearerToken:          strings.TrimSpace(r.FormValue("upstream_bearer_token")),
+		ClearUpstreamBearer:          formCheckbox(r, "clear_upstream_bearer"),
+		StdioCommand:                 strings.TrimSpace(r.FormValue("stdio_command")),
+		StdioArgs:                    normalizeMultiline(r.FormValue("stdio_args")),
+		StdioEnv:                     normalizeMultiline(r.FormValue("stdio_env")),
+		StdioWorkingDir:              strings.TrimSpace(r.FormValue("stdio_working_dir")),
+		OpenAPISpecPath:              strings.TrimSpace(r.FormValue("openapi_spec_path")),
+		OpenAPISpecURL:               strings.TrimSpace(r.FormValue("openapi_spec_url")),
+		OpenAPIBaseURL:               strings.TrimSpace(r.FormValue("openapi_base_url")),
+		OpenAPIHeaders:               normalizeMultiline(r.FormValue("openapi_headers")),
+		OpenAPITimeoutSeconds:        defaultIfEmpty(strings.TrimSpace(r.FormValue("openapi_timeout_seconds")), "30"),
+		Notes:                        strings.TrimSpace(r.FormValue("notes")),
 	}
 	if len(r.Form["access_subject"]) != 0 {
 		formData.AllowedUsers, formData.AllowedGroups, formData.DeniedUsers, formData.DeniedGroups = parseAccessMatrix(r.Form["access_subject"], r.Form["access_decision"])
@@ -1710,6 +1727,10 @@ func parseRouteForm(r *http.Request) (routeFormData, config.Route, error) {
 			Enabled:  true,
 			Scope:    formData.UpstreamOAuthScope,
 			ClientID: formData.UpstreamOAuthClientID,
+
+			ClientSecretKey:         formData.UpstreamOAuthClientSecretKey,
+			TokenEndpointAuthMethod: formData.UpstreamOAuthTokenAuthMethod,
+			ExternalOrigin:          formData.UpstreamOAuthExternalOrigin,
 		}
 	}
 
@@ -1873,6 +1894,9 @@ func newRouteFormData(route config.Route, originalID string) routeFormData {
 		form.UpstreamOAuthEnabled = route.UpstreamOAuth.Enabled
 		form.UpstreamOAuthScope = route.UpstreamOAuth.Scope
 		form.UpstreamOAuthClientID = route.UpstreamOAuth.ClientID
+		form.UpstreamOAuthClientSecretKey = route.UpstreamOAuth.ClientSecretKey
+		form.UpstreamOAuthTokenAuthMethod = route.UpstreamOAuth.TokenEndpointAuthMethod
+		form.UpstreamOAuthExternalOrigin = route.UpstreamOAuth.ExternalOrigin
 	}
 	if route.Stdio != nil {
 		form.StdioCommand = route.Stdio.Command
@@ -2734,7 +2758,26 @@ const adminDashboardTemplate = `
                   <div class="field">
                     <label for="upstream_oauth_client_id">Client-ID (optional)</label>
                     <input id="upstream_oauth_client_id" name="upstream_oauth_client_id" type="text" class="mono" value="{{.SelectedRoute.UpstreamOAuthClientID}}" placeholder="leer = dynamische Registrierung">
-                    <p class="hint">Nur noetig, wenn der Dienst keine dynamische Registrierung anbietet: dort einen oeffentlichen Client (ohne Secret, mit PKCE) mit dieser Redirect-URI anlegen: <code>{{.SelectedRoute.UpstreamOAuthCallbackURL}}</code></p>
+                    <p class="hint">Nur noetig, wenn der Dienst keine dynamische Registrierung anbietet: dort einen Client (mit PKCE) mit dieser Redirect-URI anlegen: <code>{{.SelectedRoute.UpstreamOAuthCallbackURL}}</code>. Ohne Secret-Key unten gilt er als oeffentlicher Client ohne Secret.</p>
+                  </div>
+                  <div class="field">
+                    <label for="upstream_oauth_client_secret_key">Key des Client-Secrets in der Secrets-Datei (optional)</label>
+                    <input id="upstream_oauth_client_secret_key" name="upstream_oauth_client_secret_key" type="text" class="mono" pattern="[A-Z0-9_]*" value="{{.SelectedRoute.UpstreamOAuthClientSecretKey}}" placeholder="z.B. DIENST_OAUTH_CLIENT_SECRET">
+                    <p class="hint">Fuer einen vertraulichen Client: Name des Eintrags in der Routen-Secrets-Datei, nicht das Secret selbst. Braucht eine Client-ID. Fehlt der Eintrag, verbindet der Gateway nicht und faellt nie auf einen oeffentlichen Client zurueck.{{if .SelectedRoute.UpstreamOAuthClientSecretStatus}} <strong>{{.SelectedRoute.UpstreamOAuthClientSecretStatus}}</strong>{{end}}</p>
+                  </div>
+                  <div class="field">
+                    <label for="upstream_oauth_token_endpoint_auth_method">Client-Authentifizierung am Token-Endpoint</label>
+                    <select id="upstream_oauth_token_endpoint_auth_method" name="upstream_oauth_token_endpoint_auth_method">
+                      <option value=""{{if eq .SelectedRoute.UpstreamOAuthTokenAuthMethod ""}} selected{{end}}>Standard (client_secret_basic)</option>
+                      <option value="client_secret_basic"{{if eq .SelectedRoute.UpstreamOAuthTokenAuthMethod "client_secret_basic"}} selected{{end}}>client_secret_basic</option>
+                      <option value="client_secret_post"{{if eq .SelectedRoute.UpstreamOAuthTokenAuthMethod "client_secret_post"}} selected{{end}}>client_secret_post</option>
+                    </select>
+                    <p class="hint">Nur mit Secret-Key. Gilt auch fuer Erneuern und Widerrufen.</p>
+                  </div>
+                  <div class="field">
+                    <label for="upstream_oauth_external_origin">Externer Ursprung (optional)</label>
+                    <input id="upstream_oauth_external_origin" name="upstream_oauth_external_origin" type="text" class="mono" value="{{.SelectedRoute.UpstreamOAuthExternalOrigin}}" placeholder="https://dienst.lan.example:8443">
+                    <p class="hint">Nur fuer einen Dienst im Docker-Netz des Gateways, der sich selbst (Issuer, Anmeldeseite, Resource) unter einer anderen, nur im LAN/VPN erreichbaren Adresse meldet. Nur <code>https://host[:port]</code>, ohne Pfad. Der Browser geht zur Anmeldung dorthin; alle eigenen Aufrufe des Gateways an diese Adresse gehen stattdessen unverschluesselt an den Upstream oben. Deshalb gehoeren Gateway und Dienst in ein eigenes Docker-Netz ohne weitere Container. Der Upstream darf dann keinen Basispfad haben. Verbinden geht nur im LAN/VPN, eine Aenderung trennt alle Nutzer.</p>
                   </div>
                 </div>
               </details>
