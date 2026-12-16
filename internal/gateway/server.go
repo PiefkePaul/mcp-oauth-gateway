@@ -83,6 +83,7 @@ func New(cfg *config.Config, authManager *auth.Manager) (*Server, error) {
 	authManager.SetResourceAccessChecker(server.authorizeResourceAccess)
 	authManager.SetResourceLister(server.listAccessibleResources)
 	authManager.SetChangeListener(server.revalidateSessions)
+	authManager.SetAccountConnectionsLister(server.accountConnections)
 
 	return server, nil
 }

@@ -3,6 +3,7 @@ package gateway
 import (
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/PiefkePaul/mcp-oauth-gateway/internal/auth"
@@ -26,8 +27,11 @@ type publicDashboardData struct {
 }
 
 type publicRouteView struct {
-	ID              string
-	DisplayName     string
+	ID          string
+	DisplayName string
+	// UpstreamOAuth: every user needs a connection of their own to the
+	// service behind this route.
+	UpstreamOAuth   bool
 	Description     string
 	MCPURL          string
 	OpenAPIURL      string
@@ -93,6 +97,10 @@ func (s *Server) handleRouteDocs(w http.ResponseWriter, r *http.Request, route c
 	if identity != nil {
 		data["SignedInEmail"] = identity.Email
 		data["IsAdmin"] = identity.IsAdmin
+		if route.UsesUpstreamOAuth() && routeAccessAllowed(route, identity) {
+			data["UpstreamConnected"] = s.upstreamOAuth.connected(route, identity)
+			data["ConnectionsURL"] = upstreamOAuthConnectionsPath + "?route=" + url.QueryEscape(route.ID)
+		}
 	}
 	renderPublicHTML(w, http.StatusOK, routeDocsTemplate, data)
 }
@@ -138,6 +146,7 @@ func publicRouteFromConfig(s *Server, route config.Route) publicRouteView {
 	return publicRouteView{
 		ID:              route.ID,
 		DisplayName:     route.DisplayName,
+		UpstreamOAuth:   route.UsesUpstreamOAuth(),
 		Description:     route.Notes,
 		MCPURL:          s.absoluteURL(route.PublicMCPPath()),
 		OpenAPIURL:      s.absoluteURL(route.PublicOpenAPISpecPath()),
@@ -178,6 +187,7 @@ const publicLayoutTemplate = `
     <nav>
       <a class="navlink" href="/docs">Docs</a>
       {{if .SignedInEmail}}
+        <a class="navlink" href="/account/connections">Verbundene Dienste</a>
         <a class="navlink" href="/account">{{.SignedInEmail}}</a>
         {{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin</a>{{end}}
       {{else}}
@@ -302,6 +312,16 @@ const routeDocsTemplate = `
     <a class="btn btn-ghost btn-sm" href="/">Katalog</a>
   </nav>
 </div>
+{{if .Route.UpstreamOAuth}}
+<div class="callout" style="margin-bottom:1rem; align-items:center; flex-wrap:wrap;">
+  <span>Dieser MCP-Server braucht dein eigenes Konto beim Dienst.
+  {{if not .SignedInEmail}}Melde dich an und verbinde es unter &bdquo;Verbundene Dienste&ldquo;.
+  {{else if not .ConnectionsURL}}Dein Konto darf diesen Server nicht nutzen.
+  {{else if .UpstreamConnected}}<span class="pill pill-success">Verbunden</span>
+  {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}</span>
+  {{if .ConnectionsURL}}<a class="btn btn-sm" href="{{.ConnectionsURL}}">{{if .UpstreamConnected}}Verbindung verwalten{{else}}Jetzt verbinden{{end}}</a>{{end}}
+</div>
+{{end}}
 <div class="split">
   <div class="panel">
     <div class="panel-head"><h2>Einbindung</h2></div>

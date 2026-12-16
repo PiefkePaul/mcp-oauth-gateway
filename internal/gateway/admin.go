@@ -230,12 +230,15 @@ type routeFormData struct {
 	UpstreamOAuthExternalOrigin     string
 	UpstreamOAuthClientSecretStatus string
 	// The following describe the state, they are not submitted.
-	UpstreamOAuthUserCount   int
-	UpstreamOAuthCallbackURL string
-	UpstreamBearerSource     string
-	UpstreamBearerFromFile   bool
-	UpstreamBearerDerivedKey string
-	RouteSecretsFile         string
+	UpstreamOAuthUserCount int
+	// UpstreamOAuthDisconnectWarning is set when saving would end the
+	// connections of the route's users and the admin has not confirmed it yet.
+	UpstreamOAuthDisconnectWarning string
+	UpstreamOAuthCallbackURL       string
+	UpstreamBearerSource           string
+	UpstreamBearerFromFile         bool
+	UpstreamBearerDerivedKey       string
+	RouteSecretsFile               string
 	// RouteSecretsHint says where the value for this route is maintained.
 	RouteSecretsHint      string
 	RouteSecretsStrict    bool
@@ -313,6 +316,13 @@ func (s *Server) handleAdminRouteSave(w http.ResponseWriter, r *http.Request) {
 		if existing, ok := s.routeByID(formData.OriginalID); ok {
 			preserveRouteFieldsNotInForm(existing, &route)
 		}
+	}
+	// Ending every user's connection to the service needs a second, explicit
+	// yes: with an external origin they can only reconnect from the LAN.
+	if warning := s.upstreamOAuthDisconnectWarning(formData.OriginalID, route); warning != "" && r.FormValue("confirm_disconnect_users") != "1" {
+		formData.UpstreamOAuthDisconnectWarning = warning
+		s.renderAdminDashboard(w, r, identity, formData, "", "Nicht gespeichert: "+warning+" Bitte im Formular unter \"Upstream OAuth\" bestaetigen und erneut speichern.", http.StatusConflict)
+		return
 	}
 	if route.Transport == "openapi" {
 		specPath, err := s.storeOpenAPISpecUpload(r, route.ID)
@@ -580,6 +590,77 @@ func healthCheckMessages(routeID string, result routeHealth) (notice, errText st
 	}
 }
 
+// upstreamOAuthDisconnectWarning says, for the admin, why saving next over
+// the route originalID would end the upstream OAuth connections of its
+// users, or "" when it would not or nobody is connected.
+func (s *Server) upstreamOAuthDisconnectWarning(originalID string, next config.Route) string {
+	existing, ok := s.routeByID(strings.TrimSpace(originalID))
+	if !ok || !existing.UsesUpstreamOAuth() {
+		return ""
+	}
+	count := s.authManager.RouteUpstreamOAuthUserCount(existing.ID)
+	if count == 0 {
+		return ""
+	}
+	if err := config.NormalizeRoute(&next); err != nil {
+		// Not saved anyway; the save reports the error.
+		return ""
+	}
+	reason := ""
+	switch {
+	case !next.UsesUpstreamOAuth():
+		reason = "Upstream OAuth wird fuer diese Route abgeschaltet"
+	case next.UpstreamOAuthExternalOrigin() != existing.UpstreamOAuthExternalOrigin():
+		reason = "der externe Ursprung aendert sich"
+	case upstreamOAuthClientID(next) != upstreamOAuthClientID(existing):
+		reason = "die Client-ID aendert sich"
+	default:
+		before, errBefore := upstreamMCPURL(existing)
+		after, errAfter := upstreamMCPURL(next)
+		if errBefore != nil || errAfter != nil || before.String() != after.String() {
+			reason = "die Adresse des Upstreams aendert sich"
+		}
+	}
+	if reason == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s. Damit verlieren %d verbundene Nutzer ihre Verbindung zum Dienst und muessen sich neu verbinden.", strings.ToUpper(reason[:1])+reason[1:], count)
+}
+
+// upstreamOAuthImportWarnings lists, for an import that replaces all routes,
+// the routes whose users would lose their upstream OAuth connection: routes
+// that change in a way that ends them, and routes the import leaves out.
+func (s *Server) upstreamOAuthImportWarnings(imported []config.Route) []string {
+	byID := make(map[string]config.Route, len(imported))
+	for _, route := range imported {
+		byID[strings.TrimSpace(route.ID)] = route
+	}
+	warnings := []string{}
+	for _, existing := range s.routesSnapshot() {
+		if !existing.UsesUpstreamOAuth() {
+			continue
+		}
+		next, ok := byID[existing.ID]
+		if !ok {
+			if count := s.authManager.RouteUpstreamOAuthUserCount(existing.ID); count > 0 {
+				warnings = append(warnings, fmt.Sprintf("Route %q fehlt im Import; %d verbundene Nutzer koennen den Dienst dann nicht mehr nutzen.", existing.ID, count))
+			}
+			continue
+		}
+		if warning := s.upstreamOAuthDisconnectWarning(existing.ID, next); warning != "" {
+			warnings = append(warnings, fmt.Sprintf("Route %q: %s", existing.ID, warning))
+		}
+	}
+	return warnings
+}
+
+func upstreamOAuthClientID(route config.Route) string {
+	if route.UpstreamOAuth == nil {
+		return ""
+	}
+	return strings.TrimSpace(route.UpstreamOAuth.ClientID)
+}
+
 func (s *Server) handleAdminRouteCheck(w http.ResponseWriter, r *http.Request) {
 	identity, ok := s.requireAdminPost(w, r)
 	if !ok {
@@ -758,6 +839,11 @@ func (s *Server) handleAdminUserPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// The form's required box is only checked by the browser.
+	if r.FormValue("confirm_password_reset") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Passwort nicht geaendert: Bitte bestaetigen, dass das Passwort dieses Nutzers ueberschrieben werden soll.", http.StatusBadRequest)
+		return
+	}
 	if err := s.authManager.SetUserPassword(strings.TrimSpace(r.FormValue("user_id")), r.FormValue("password")); err != nil {
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
 		return
@@ -998,6 +1084,16 @@ func (s *Server) handleAdminRoutesImport(w http.ResponseWriter, r *http.Request)
 	routes, err := config.ParseRoutesPayload(payload)
 	if err != nil {
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
+		return
+	}
+	// The form's required box is only checked by the browser.
+	if r.FormValue("confirm_import") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Nicht importiert: Bitte bestaetigen, dass der Import alle vorhandenen Routen ersetzt.", http.StatusBadRequest)
+		return
+	}
+	// Like saving one route: ending users' connections needs its own yes.
+	if warnings := s.upstreamOAuthImportWarnings(routes); len(warnings) > 0 && r.FormValue("confirm_disconnect_users") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Nicht importiert: "+strings.Join(warnings, " ")+" Bitte beim Import zusaetzlich \"Verbindungen beenden\" ankreuzen und erneut importieren.", http.StatusConflict)
 		return
 	}
 	if err := s.replacePersistedRoutes(routes); err != nil {
@@ -2518,6 +2614,7 @@ const adminDashboardTemplate = `
       <div class="rail-group">
         <div class="rail-title">Zugriff</div>
         <a class="rail-link {{if eq .ActiveTab "users"}}is-active{{end}}" href="/admin?tab=users">Nutzer &amp; Gruppen</a>
+        <a class="rail-link" href="/account/connections" title="Deine eigenen Anmeldungen bei MCP-Servern mit Upstream OAuth: verbinden, neu anmelden, trennen.">Meine verbundenen Dienste</a>
       </div>
       <div class="rail-group">
         <div class="rail-title">Werkzeuge</div>
@@ -2541,7 +2638,15 @@ const adminDashboardTemplate = `
                 <textarea id="routes_yaml" name="routes_yaml" placeholder="routes: []" rows="3"></textarea>
                 <p class="hint">Ersetzt die aktuelle Routen-Konfiguration nach erfolgreicher Validierung.</p>
               </div>
-              <button type="submit" class="btn btn-sm">Importieren</button>
+              <label class="confirm-check">
+                <input type="checkbox" name="confirm_import" value="1" required>
+                <span>Ich will <strong>alle {{len .Routes}} vorhandenen Routen</strong> durch den Import ersetzen. Routen, die im Import fehlen, sind danach weg.</span>
+              </label>
+              <label class="confirm-check">
+                <input type="checkbox" name="confirm_disconnect_users" value="1">
+                <span>Verbindungen beenden: auch importieren, wenn Nutzer dadurch ihre Anmeldung bei einem Dienst mit Upstream OAuth verlieren. Ohne diesen Haken lehnt der Gateway einen solchen Import ab.</span>
+              </label>
+              <button type="submit" class="btn btn-sm btn-danger">Importieren und ersetzen</button>
             </form>
           </div>
         </details>
@@ -2740,10 +2845,19 @@ const adminDashboardTemplate = `
                   <p class="hint" style="margin-top:.2rem;">Aus lassen, wenn der Gateway interne Header wie <code>Authorization: Bearer ...</code> setzen soll.</p>
                 </span>
               </label>
-              <details style="margin-top:.85rem;"{{if .SelectedRoute.UpstreamOAuthEnabled}} open{{end}}>
+              <details style="margin-top:.85rem;"{{if or .SelectedRoute.UpstreamOAuthEnabled .SelectedRoute.UpstreamOAuthDisconnectWarning}} open{{end}}>
                 <summary>Upstream OAuth (Anmeldung je Nutzer)</summary>
                 <div style="margin-top:.8rem;">
-                  <p class="hint">Fuer MCP-Server, die selbst per OAuth geschuetzt sind, z.B. gehostete Dienste wie <code>https://mcp.notion.com</code>. Jeder Nutzer verbindet einmalig sein eigenes Konto unter <code>/account/connections</code>; der Gateway speichert die Tokens verschluesselt, erneuert sie und sendet sie an den Upstream. Endpunkte findet der Gateway selbst (Discovery), als Client registriert er sich dynamisch.</p>
+                  <p class="hint">Fuer MCP-Server, die selbst per OAuth geschuetzt sind, z.B. gehostete Dienste wie <code>https://mcp.notion.com</code>. Jeder Nutzer verbindet einmalig sein eigenes Konto unter <a href="/account/connections" target="_blank" rel="noopener">Verbundene Dienste</a> (<code>/account/connections</code>) und meldet sich dort bei Bedarf neu an; der Gateway speichert die Tokens verschluesselt, erneuert sie und sendet sie an den Upstream. Endpunkte findet der Gateway selbst (Discovery), als Client registriert er sich dynamisch.</p>
+                  {{if .SelectedRoute.UpstreamOAuthDisconnectWarning}}
+                  <div class="callout danger" style="display:block; margin:.6rem 0;">
+                    <strong>Best&auml;tigung n&ouml;tig.</strong> {{.SelectedRoute.UpstreamOAuthDisconnectWarning}} Bearer-Felder musst du nach dieser R&uuml;ckfrage neu ausf&uuml;llen.
+                    <label class="confirm-check">
+                      <input type="checkbox" name="confirm_disconnect_users" value="1">
+                      <span>Ja, trotzdem speichern und die Verbindungen beenden.</span>
+                    </label>
+                  </div>
+                  {{end}}
                   <label class="checkbox-row">
                     <input id="upstream_oauth_enabled" name="upstream_oauth_enabled" type="checkbox" {{if .SelectedRoute.UpstreamOAuthEnabled}}checked{{end}}>
                     <span>
@@ -2914,14 +3028,26 @@ const adminDashboardTemplate = `
               </div>
             </details>
 
-            <div style="display:flex; justify-content:space-between; gap:.6rem; margin-top:1.1rem;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:.6rem; margin-top:1.1rem;">
               {{if .SelectedRoute.OriginalID}}
-                <div style="display:flex; gap:.5rem;">
-                  <button type="submit" form="routeDeleteForm" class="btn btn-danger btn-sm">Route loeschen</button>
-                  <button type="submit" form="routeRestartForm" class="btn btn-sm" title="Beendet alle Sessions dieser Route und startet sie neu, z.B. nach einem Austausch der Executable.">Neu starten</button>
+                <div style="display:flex; align-items:flex-start; flex-wrap:wrap; gap:.5rem;">
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Route l&ouml;schen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Route <strong>{{.SelectedRoute.DisplayName}}</strong> wirklich l&ouml;schen? Sie ist sofort nicht mehr erreichbar. Gel&ouml;scht werden auch ihre im Gateway gespeicherten Zugangsdaten (Upstream-Bearer{{if .SelectedRoute.UpstreamOAuthEnabled}}, Upstream-OAuth-Verbindungen von {{.SelectedRoute.UpstreamOAuthUserCount}} Nutzern{{end}}) und eine vom Gateway verwaltete STDIO-Installation. Das l&auml;sst sich nicht r&uuml;ckg&auml;ngig machen.</p>
+    <button type="submit" form="routeDeleteForm" class="btn btn-sm btn-danger">Ja, Route l&ouml;schen</button>
+  </div>
+</details>
+<details class="confirm">
+  <summary class="btn btn-sm"><span class="confirm-ask">Neu starten</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Route <strong>{{.SelectedRoute.DisplayName}}</strong> neu starten? Alle laufenden Sessions dieser Route werden beendet; verbundene Clients m&uuml;ssen sich neu verbinden. Ungespeicherte &Auml;nderungen im Formular gehen verloren.</p>
+    <button type="submit" form="routeRestartForm" class="btn btn-sm btn-danger">Ja, neu starten</button>
+  </div>
+</details>
                 </div>
               {{else}}<span></span>{{end}}
-              <div style="display:flex; gap:.5rem;">
+              <div style="display:flex; align-items:flex-start; gap:.5rem; margin-left:auto;">
                 <a class="btn btn-sm discard-link" href="/admin?{{if .SelectedRoute.OriginalID}}route={{.SelectedRoute.OriginalID}}{{else}}new=1{{end}}">Verwerfen</a>
                 <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
               </div>
@@ -3007,12 +3133,24 @@ const adminDashboardTemplate = `
                         <form method="post" action="/admin/deployments/stop" style="display:inline;">
                           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                           <input type="hidden" name="route_id" value="{{.RouteID}}">
-                          <button type="submit" class="btn btn-sm btn-ghost">Stop</button>
+<details class="confirm">
+  <summary class="btn btn-sm btn-ghost"><span class="confirm-ask">Stop</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Container von <strong>{{.DisplayName}}</strong> stoppen? Die Route ist nicht erreichbar, bis er wieder gestartet wird.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, stoppen</button>
+  </div>
+</details>
                         </form>
                         <form method="post" action="/admin/deployments/remove" style="display:inline;">
                           <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                           <input type="hidden" name="route_id" value="{{.RouteID}}">
-                          <button type="submit" class="btn btn-sm btn-danger">Entfernen</button>
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Entfernen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Container <strong>{{.ContainerName}}</strong> wirklich entfernen? Die Route <code>{{.RouteID}}</code> bleibt bestehen, zeigt danach aber ins Leere.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, entfernen</button>
+  </div>
+</details>
                         </form>
                       {{end}}
                       <a class="btn btn-sm btn-ghost" href="/admin?route={{.RouteID}}">Route</a>
@@ -3452,7 +3590,19 @@ const adminDashboardTemplate = `
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="user_id" value="{{.ID}}">
                     <input type="hidden" name="is_admin" value="{{if .IsAdmin}}false{{else}}true{{end}}">
-                    <button type="submit" class="btn btn-sm">{{if .IsAdmin}}Admin-Rolle entfernen{{else}}Admin-Rolle geben{{end}}</button>
+{{if .IsAdmin}}<details class="confirm">
+  <summary class="btn btn-sm"><span class="confirm-ask">Admin-Rolle entfernen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p><strong>{{.Email}}</strong> die Admin-Rolle entziehen? Der Nutzer verliert sofort den Zugriff auf das Admin-Dashboard und auf Routen, die nur Admins nutzen d&uuml;rfen.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, Admin-Rolle entfernen</button>
+  </div>
+</details>{{else}}<details class="confirm">
+  <summary class="btn btn-sm"><span class="confirm-ask">Admin-Rolle geben</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p><strong>{{.Email}}</strong> zum Admin machen? Admins k&ouml;nnen alle Routen, Zugangsdaten und Nutzer verwalten.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, Admin-Rolle geben</button>
+  </div>
+</details>{{end}}
                   </form>
                 </div>
               </details>
@@ -3467,13 +3617,23 @@ const adminDashboardTemplate = `
                       <label for="password_{{.ID}}">Passwort zuruecksetzen</label>
                       <input id="password_{{.ID}}" name="password" type="password" minlength="10" placeholder="Neues Passwort" required>
                     </div>
+                    <label class="confirm-check">
+                      <input type="checkbox" name="confirm_password_reset" value="1" required>
+                      <span>Ich will das Passwort von <strong>{{.Email}}</strong> &uuml;berschreiben. Das alte Passwort gilt danach nicht mehr.</span>
+                    </label>
                     <button type="submit" class="btn btn-sm" style="margin-top:.6rem;">Passwort setzen</button>
                   </form>
 
                   <form method="post" action="/admin/users/delete">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="user_id" value="{{.ID}}">
-                    <button type="submit" class="btn btn-sm btn-danger">Nutzer loeschen</button>
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Nutzer l&ouml;schen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Nutzer <strong>{{.Email}}</strong> wirklich l&ouml;schen? Das Konto, seine autorisierten Clients und seine Tokens sind danach weg. Das l&auml;sst sich nicht r&uuml;ckg&auml;ngig machen.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, Nutzer l&ouml;schen</button>
+  </div>
+</details>
                   </form>
                 </div>
               </details>
@@ -3495,7 +3655,13 @@ const adminDashboardTemplate = `
                               <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                               <input type="hidden" name="user_id" value="{{$selected.ID}}">
                               <input type="hidden" name="device_id" value="{{.ID}}">
-                              <button type="submit" class="btn btn-sm btn-danger">Widerrufen</button>
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Widerrufen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Zugang von <strong>{{.ClientName}}</strong> f&uuml;r <strong>{{$selected.Email}}</strong> wirklich widerrufen? Alle Tokens dieses Clients werden ung&uuml;ltig. Er muss danach neu autorisiert werden.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, widerrufen</button>
+  </div>
+</details>
                             </form>
                           </td>
                         </tr>
@@ -3535,7 +3701,13 @@ const adminDashboardTemplate = `
                   <form method="post" action="/admin/groups/delete">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                     <input type="hidden" name="group_id" value="{{.ID}}">
-                    <button type="submit" class="btn btn-sm btn-danger">L&ouml;schen</button>
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">L&ouml;schen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Gruppe <strong>{{.Name}}</strong> ({{.MemberCount}} Mitglieder) wirklich l&ouml;schen? Routen, die nur &uuml;ber diese Gruppe freigegeben sind, verlieren diese Freigabe.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, Gruppe l&ouml;schen</button>
+  </div>
+</details>
                   </form>
                 </div>
               {{else}}

@@ -320,6 +320,36 @@ const Style = `<style>
   }
   .confirm-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.1rem; justify-content: flex-end; }
 
+  /* ---------- two-step confirmation without JavaScript ----------
+     The summary is the button. Opened, it turns into "Abbrechen" and shows
+     what the action does next to the button that really sends the form.
+     Works on pages whose Content-Security-Policy allows no script. */
+  details.confirm, details + details.confirm { display: inline-block; vertical-align: top; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; }
+  details.confirm > summary { list-style: none; margin: 0; }
+  details.confirm > summary::-webkit-details-marker { display: none; }
+  details.confirm[open] > summary { margin-bottom: 0; color: var(--ink); }
+  details.confirm > summary .confirm-cancel { display: none; }
+  details.confirm[open] > summary .confirm-ask { display: none; }
+  details.confirm[open] > summary .confirm-cancel { display: inline; }
+  .confirm-box {
+    margin-top: .5rem; padding: .7rem .8rem; max-width: 24rem; white-space: normal;
+    border: 1px solid var(--danger); border-radius: var(--radius-sm); background: var(--danger-soft);
+    font-size: .82rem; font-weight: 400; color: var(--ink);
+  }
+  .confirm-box p { margin: 0 0 .6rem; }
+  .confirm-check { display: flex; gap: .5rem; align-items: flex-start; font-size: .82rem; font-weight: 400; margin-top: .6rem; }
+  .confirm-check input { width: auto; margin-top: .15rem; flex: none; }
+
+  /* ---------- connected services: one card per service ---------- */
+  .conn-list { display: grid; gap: .7rem; }
+  .conn-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: .9rem 1.1rem; box-shadow: var(--shadow); }
+  .conn-card.is-highlight { border-color: var(--accent-strong); }
+  .conn-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .7rem 1.2rem; }
+  .conn-head .rrc-id { flex: 0 1 14rem; min-width: 0; }
+  .conn-head .rrc-desc { flex: 1 1 12rem; margin: 0; }
+  .conn-actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: flex-start; margin-left: auto; }
+  .conn-note { margin: .7rem 0 0; padding-top: .6rem; border-top: 1px solid var(--line); }
+
   /* ---------- build & stdio: choose which form to show ---------- */
   .build-chooser { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
   .build-choice {
