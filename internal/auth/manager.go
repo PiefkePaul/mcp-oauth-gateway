@@ -111,6 +111,32 @@ type Manager struct {
 	resourceAccessChecker ResourceAccessChecker
 	resourceLister        ResourceLister
 	changeListener        func()
+	accountConnections    AccountConnectionsLister
+}
+
+// AccountConnection is one service with upstream OAuth on the account page:
+// an MCP server at which the user signs in with an account of their own.
+type AccountConnection struct {
+	DisplayName string
+	Host        string
+	Connected   bool
+	ConnectedAt string
+	Account     string
+	// ManageURL is the page where the user connects, signs in again or
+	// disconnects.
+	ManageURL string
+}
+
+// AccountConnectionsLister returns the services with upstream OAuth that
+// identity may use.
+type AccountConnectionsLister func(identity *Identity) []AccountConnection
+
+// SetAccountConnectionsLister sets where the account page gets its
+// "Verbundene Dienste" section from. Without it the section is left out.
+func (m *Manager) SetAccountConnectionsLister(lister AccountConnectionsLister) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.accountConnections = lister
 }
 
 type Identity struct {
@@ -903,7 +929,16 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 	if len(newBearerToken) > 0 {
 		token = newBearerToken[0]
 	}
+	m.mu.Lock()
+	lister := m.accountConnections
+	m.mu.Unlock()
+	var connections []AccountConnection
+	if lister != nil {
+		// Called without the lock: the lister reads tokens through the manager.
+		connections = lister(identity)
+	}
 	renderHTML(w, accountTemplate, map[string]any{
+		"Connections":    connections,
 		"CSRFToken":      m.ensureCSRFCookie(w, r),
 		"Email":          identity.Email,
 		"IsAdmin":        identity.IsAdmin,
@@ -3055,9 +3090,35 @@ const accountTemplate = `
   <div class="stat-tile"><div class="label">Ger&auml;te</div><div class="value">{{len .Devices}}</div></div>
 </div>
 <div class="cluster">
+  <a class="btn btn-ghost btn-sm" href="/">Katalog</a>
   {{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin-Dashboard &ouml;ffnen</a>{{end}}
-  <a class="btn btn-ghost btn-sm" href="/account/connections">Verbundene Dienste</a>
 </div>
+
+{{if .Connections}}
+<div>
+  <div class="fieldset-title" style="margin-top:0;">Verbundene Dienste</div>
+  <p class="hint">MCP-Server, bei denen du dich mit einem eigenen Konto beim Dienst anmeldest. Hier meldest du dich auch neu an, wenn eine Verbindung nicht mehr funktioniert.</p>
+</div>
+<div class="conn-list">
+  {{range .Connections}}
+    <article class="conn-card">
+      <div class="conn-head">
+        <div class="rrc-id">
+          <h3>{{.DisplayName}}</h3>
+          <div class="path">{{.Host}}</div>
+        </div>
+        <p class="rrc-desc">
+          {{if .Connected}}<span class="pill pill-success">Verbunden</span> seit {{.ConnectedAt}}{{if .Account}} mit <strong>{{.Account}}</strong>{{end}}
+          {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}
+        </p>
+        <div class="conn-actions">
+          <a class="btn btn-sm{{if not .Connected}} btn-primary{{end}}" href="{{.ManageURL}}">{{if .Connected}}Neu anmelden / Trennen{{else}}Verbinden{{end}}</a>
+        </div>
+      </div>
+    </article>
+  {{end}}
+</div>
+{{end}}
 
 <div>
   <div class="fieldset-title" style="margin-top:0;">Registrierte Clients / Ger&auml;te</div>
@@ -3078,7 +3139,13 @@ const accountTemplate = `
               <form method="post" action="/account/devices/delete">
                 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                 <input type="hidden" name="device_id" value="{{.ID}}">
-                <button type="submit" class="btn btn-sm btn-danger">Widerrufen</button>
+                <details class="confirm">
+                  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Widerrufen</span><span class="confirm-cancel">Abbrechen</span></summary>
+                  <div class="confirm-box">
+                    <p>Zugang von <strong>{{.ClientName}}</strong>{{if .Resource}} f&uuml;r <span class="mono" style="word-break:break-all;">{{.Resource}}</span>{{end}} wirklich widerrufen? Alle Tokens dieses Clients werden ung&uuml;ltig. Er muss danach neu autorisiert werden.</p>
+                    <button type="submit" class="btn btn-sm btn-danger">Ja, widerrufen</button>
+                  </div>
+                </details>
               </form>
             </td>
           </tr>
@@ -3129,7 +3196,13 @@ const accountTemplate = `
               <form method="post" action="/account/tokens/delete">
                 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
                 <input type="hidden" name="token_id" value="{{.ID}}">
-                <button type="submit" class="btn btn-sm btn-danger">Widerrufen</button>
+                <details class="confirm">
+                  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Widerrufen</span><span class="confirm-cancel">Abbrechen</span></summary>
+                  <div class="confirm-box">
+                    <p>Bearer Token <strong>{{.Name}}</strong> wirklich widerrufen? Er ist sofort ung&uuml;ltig und l&auml;sst sich nicht wiederherstellen. Alles, was ihn nutzt, braucht einen neuen Token.</p>
+                    <button type="submit" class="btn btn-sm btn-danger">Ja, widerrufen</button>
+                  </div>
+                </details>
               </form>
             </td>
           </tr>

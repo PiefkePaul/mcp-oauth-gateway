@@ -628,8 +628,21 @@ func TestAdminRouteSaveUpstreamOAuth(t *testing.T) {
 	}
 	form.Del("pass_authorization_header")
 
-	// Switching it off removes registration and tokens.
+	// Switching it off would disconnect the user: not without a second yes.
 	form.Del("upstream_oauth_enabled")
+	rec := postAdminRouteSave(t, server, cookies, form)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `name="confirm_disconnect_users"`) {
+		t.Fatalf("expected 409 with the confirmation box, got %d", rec.Code)
+	}
+	if saved, _ := server.routeByID("notion"); !saved.UsesUpstreamOAuth() {
+		t.Fatalf("the route was saved without the confirmation")
+	}
+	if _, ok := server.authManager.RouteUserUpstreamOAuth("notion", userID); !ok {
+		t.Fatalf("the connection was dropped without the confirmation")
+	}
+
+	// Confirmed, it removes registration and tokens.
+	form.Set("confirm_disconnect_users", "1")
 	if rec := postAdminRouteSave(t, server, cookies, form); rec.Code != http.StatusFound {
 		t.Fatalf("save route without oauth: %d %s", rec.Code, rec.Body.String())
 	}

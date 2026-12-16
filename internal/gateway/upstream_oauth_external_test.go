@@ -908,9 +908,16 @@ func TestAdminRouteSaveExternalOrigin(t *testing.T) {
 		}
 	}
 
-	// Another external origin ends every connection.
+	// Another external origin ends every connection, so the save asks first.
 	values := form()
 	values.Set("upstream_oauth_external_origin", "https://dienst.lan.example:9443")
+	if rec := postAdminRouteSave(t, f.server, cookies, values); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 without the confirmation, got %d", rec.Code)
+	}
+	if !f.server.upstreamOAuth.connected(f.route(t), &auth.Identity{UserID: userID}) {
+		t.Fatalf("the connection was dropped without the confirmation")
+	}
+	values.Set("confirm_disconnect_users", "1")
 	if rec := postAdminRouteSave(t, f.server, cookies, values); rec.Code != http.StatusFound {
 		t.Fatalf("save route with another origin: %d %s", rec.Code, rec.Body.String())
 	}

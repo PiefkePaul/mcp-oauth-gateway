@@ -88,14 +88,18 @@ func (s *Server) handleUpstreamConnections(w http.ResponseWriter, r *http.Reques
 	s.renderUpstreamConnections(w, r, identity, http.StatusOK, query.Get("status"), query.Get("route"), auth.SanitizeNext(query.Get("next")))
 }
 
-func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Request, identity *auth.Identity, status int, statusCode, highlightRoute, next string) {
+// upstreamConnectionViews lists the services with upstream OAuth that
+// identity may use, each with the state of the user's own connection.
+func (s *Server) upstreamConnectionViews(identity *auth.Identity) []upstreamConnectionView {
 	views := []upstreamConnectionView{}
+	if identity == nil {
+		return views
+	}
 	for _, route := range s.upstreamOAuthRoutesFor(identity) {
 		view := upstreamConnectionView{
 			RouteID:      route.ID,
 			DisplayName:  route.DisplayName,
 			UpstreamHost: upstreamHost(route),
-			Highlight:    route.ID == highlightRoute,
 		}
 		if external := routeExternalOrigin(route); external != nil {
 			// The address the user signs in at, not the internal one.
@@ -108,6 +112,32 @@ func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Reques
 			view.ConnectedAt = time.Unix(token.ConnectedAt, 0).Format("2006-01-02 15:04")
 		}
 		views = append(views, view)
+	}
+	return views
+}
+
+// accountConnections feeds the "Verbundene Dienste" section of the account
+// page, which the auth package renders.
+func (s *Server) accountConnections(identity *auth.Identity) []auth.AccountConnection {
+	views := s.upstreamConnectionViews(identity)
+	connections := make([]auth.AccountConnection, 0, len(views))
+	for _, view := range views {
+		connections = append(connections, auth.AccountConnection{
+			DisplayName: view.DisplayName,
+			Host:        view.UpstreamHost,
+			Connected:   view.Connected,
+			ConnectedAt: view.ConnectedAt,
+			Account:     view.Account,
+			ManageURL:   upstreamOAuthConnectionsPath + "?route=" + url.QueryEscape(view.RouteID),
+		})
+	}
+	return connections
+}
+
+func (s *Server) renderUpstreamConnections(w http.ResponseWriter, r *http.Request, identity *auth.Identity, status int, statusCode, highlightRoute, next string) {
+	views := s.upstreamConnectionViews(identity)
+	for i := range views {
+		views[i].Highlight = views[i].RouteID == highlightRoute
 	}
 	data := map[string]any{
 		"Title":         s.cfg.AccountPortalTitle,
@@ -310,34 +340,43 @@ const upstreamConnectionsTemplate = `
 {{if .Error}}<div class="callout danger">{{.Error}}</div>{{end}}
 {{if .Next}}<div class="callout">Der angefragte MCP-Server braucht zuerst eine Verbindung zum Dienst. Nach dem Verbinden geht es automatisch mit der Freigabe fuer deinen Client weiter.</div>{{end}}
 {{if .Connections}}
-  <div class="catalog-list">
+  <div class="conn-list">
     {{range .Connections}}
       {{if or (not $.Next) .Highlight}}
-      <article class="route-row-card">
-        <div class="rrc-id">
-          <h3>{{.DisplayName}}</h3>
-          <div class="path">{{.UpstreamHost}}</div>
-        </div>
-        <p class="rrc-desc">
-          {{if .Connected}}<span class="pill pill-success">Verbunden</span> seit {{.ConnectedAt}}{{if .Account}} mit <strong>{{.Account}}</strong>{{end}}
-          {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}
-        </p>{{if .LANOnly}}
-        <p class="hint">{{$.LANOnlyHint}}</p>{{end}}
-        <div class="rrc-actions">
-          <form method="post" action="/account/connections/connect">
-            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-            <input type="hidden" name="route_id" value="{{.RouteID}}">
-            <input type="hidden" name="next" value="{{$.Next}}">
-            <button class="btn btn-primary btn-sm" type="submit">{{if .Connected}}Neu verbinden{{else}}Verbinden{{end}}</button>
-          </form>
-          {{if .Connected}}
-          <form method="post" action="/account/connections/disconnect">
-            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-            <input type="hidden" name="route_id" value="{{.RouteID}}">
-            <button class="btn btn-ghost btn-sm" type="submit">Trennen</button>
-          </form>
-          {{end}}
-        </div>
+      <article class="conn-card{{if .Highlight}} is-highlight{{end}}">
+        <div class="conn-head">
+          <div class="rrc-id">
+            <h3>{{.DisplayName}}</h3>
+            <div class="path">{{.UpstreamHost}}</div>
+          </div>
+          <p class="rrc-desc">
+            {{if .Connected}}<span class="pill pill-success">Verbunden</span> seit {{.ConnectedAt}}{{if .Account}} mit <strong>{{.Account}}</strong>{{end}}
+            {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}
+          </p>
+          <div class="conn-actions">
+            <form method="post" action="/account/connections/connect">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <input type="hidden" name="route_id" value="{{.RouteID}}">
+              <input type="hidden" name="next" value="{{$.Next}}">
+              <button class="btn btn-primary btn-sm" type="submit"{{if .Connected}} title="Meldet dich beim Dienst neu an. Die bisherige Verbindung bleibt, bis die neue steht."{{end}}>{{if .Connected}}Neu anmelden{{else}}Verbinden{{end}}</button>
+            </form>
+            {{if .Connected}}
+            <form method="post" action="/account/connections/disconnect">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              <input type="hidden" name="route_id" value="{{.RouteID}}">
+              <details class="confirm">
+                <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Trennen</span><span class="confirm-cancel">Abbrechen</span></summary>
+                <div class="confirm-box">
+                  <p>Verbindung zu <strong>{{.DisplayName}}</strong> wirklich trennen? Der Gateway l&ouml;scht deine Tokens und widerruft sie beim Dienst. Dieser MCP-Server funktioniert f&uuml;r dich erst wieder nach erneutem Verbinden.{{if .LANOnly}} Das geht bei diesem Dienst nur aus dem LAN oder VPN.{{end}}</p>
+                  <button class="btn btn-sm btn-danger" type="submit">Ja, trennen</button>
+                </div>
+              </details>
+            </form>
+            {{end}}
+          </div>
+        </div>{{if .Connected}}
+        <p class="hint conn-note">&bdquo;Neu anmelden&ldquo; erneuert die Anmeldung beim Dienst, z.B. nach einem Konto- oder Rechtewechsel. Die bisherige Verbindung bleibt bestehen, bis die neue steht.</p>{{end}}{{if .LANOnly}}
+        <p class="hint conn-note">{{$.LANOnlyHint}}</p>{{end}}
       </article>
       {{end}}
     {{end}}
