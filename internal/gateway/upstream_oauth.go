@@ -106,6 +106,9 @@ type upstreamOAuthEndpointError struct {
 	Status      int
 	Code        string
 	Description string
+	// local: not an answer of the upstream; the gateway found out itself
+	// that the stored tokens belong to another client.
+	local bool
 }
 
 func (e *upstreamOAuthEndpointError) Error() string {
@@ -1150,7 +1153,7 @@ func (m *upstreamOAuthManager) accessToken(ctx context.Context, route config.Rou
 	refreshed, err := m.refresh(refreshCtx, route, token)
 	if err != nil {
 		var endpointErr *upstreamOAuthEndpointError
-		if errors.As(err, &endpointErr) && endpointErr.grantEnded() {
+		if errors.As(err, &endpointErr) && endpointErr.grantEnded() && !clientSecretRejected(route, endpointErr) {
 			log.Printf("upstream oauth: connection ended route=%s user=%s reason=%s", route.ID, identity.UserID, endpointErr.Code)
 			_ = manager.DeleteRouteUserUpstreamOAuth(route.ID, identity.UserID)
 			return "", errUpstreamOAuthNotConnected
@@ -1168,6 +1171,16 @@ func (m *upstreamOAuthManager) accessToken(ctx context.Context, route config.Rou
 	return refreshed.AccessToken, nil
 }
 
+// clientSecretRejected reports whether the upstream refused the route's
+// confidential client itself. That is a wrong or outdated secret in the
+// route secrets file, a configuration error that is fixed there. The users'
+// grants are not affected by it and must survive it: deleting them would
+// disconnect every user of the route, and with an external origin they can
+// only reconnect from the LAN or VPN.
+func clientSecretRejected(route config.Route, err *upstreamOAuthEndpointError) bool {
+	return err.Code == "invalid_client" && !err.local && route.UpstreamOAuthClientSecretKey() != ""
+}
+
 func (m *upstreamOAuthManager) refresh(ctx context.Context, route config.Route, token auth.UpstreamOAuthToken) (auth.UpstreamOAuthToken, error) {
 	metadata, err := m.discover(ctx, route)
 	if err != nil {
@@ -1179,7 +1192,7 @@ func (m *upstreamOAuthManager) refresh(ctx context.Context, route config.Route, 
 	}
 	if client.Issuer != token.Issuer || client.ClientID != token.ClientID {
 		// The tokens belong to a registration that no longer exists.
-		return auth.UpstreamOAuthToken{}, &upstreamOAuthEndpointError{Status: http.StatusBadRequest, Code: "invalid_client", Description: "the gateway's client registration changed"}
+		return auth.UpstreamOAuthToken{}, &upstreamOAuthEndpointError{Status: http.StatusBadRequest, Code: "invalid_client", Description: "the gateway's client registration changed", local: true}
 	}
 	response, err := m.tokenRequest(forRoute(ctx, route), metadata.TokenEndpoint, client, url.Values{
 		"grant_type":    {"refresh_token"},

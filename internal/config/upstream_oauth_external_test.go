@@ -112,4 +112,15 @@ routes:
 	if err := ValidateRouteSecretKeys(routes); err != nil {
 		t.Fatalf("distinct keys were refused: %v", err)
 	}
+	// Its own derived bearer key is refused too.
+	routes[0].UpstreamOAuth.ClientSecretKey = "SECRETS_MANAGER"
+	if err := ValidateRouteSecretKeys(routes); err == nil {
+		t.Fatalf("a client secret under the route's own bearer key must be refused")
+	}
+	// Two routes may use the same client at the same service.
+	routes[0].UpstreamOAuth.ClientSecretKey = "SHARED_OAUTH_CLIENT_SECRET"
+	routes[1].UpstreamOAuth = &RouteUpstreamOAuth{Enabled: true, ClientID: "gateway", ClientSecretKey: "SHARED_OAUTH_CLIENT_SECRET"}
+	if err := ValidateRouteSecretKeys(routes); err != nil {
+		t.Fatalf("two routes sharing one client secret key were refused: %v", err)
+	}
 }

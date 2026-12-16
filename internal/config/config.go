@@ -689,16 +689,16 @@ func ValidateRouteSecretKeys(routes []Route) error {
 		seen[key] = route.ID
 	}
 	// A client secret under a key that is also some route's bearer key
-	// would be sent to that route's upstream as bearer.
+	// would be sent to that route's upstream as bearer. Two routes may
+	// share one client secret key: the same client at the same service.
 	for _, route := range routes {
 		key := route.UpstreamOAuthClientSecretKey()
 		if key == "" {
 			continue
 		}
 		if other, exists := seen[key]; exists {
-			return fmt.Errorf("route %q upstream_oauth.client_secret_key %q is already the route secrets key of route %q; choose another name", route.ID, key, other)
+			return fmt.Errorf("route %q upstream_oauth.client_secret_key %q is also the upstream bearer key of route %q; choose another name", route.ID, key, other)
 		}
-		seen[key] = route.ID
 	}
 	return nil
 }

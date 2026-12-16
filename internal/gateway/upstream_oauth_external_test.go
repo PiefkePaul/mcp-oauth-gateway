@@ -66,6 +66,7 @@ type fakeExternalService struct {
 	issued        int
 	// Knobs.
 	authMethod  string // how the client has to authenticate
+	failRefresh string // OAuth error code a refresh is answered with
 	resourceDoc func(doc map[string]any)
 	serverDoc   func(doc map[string]any)
 	challenge   string
@@ -132,6 +133,10 @@ func newFakeExternalService(t *testing.T) *fakeExternalService {
 			return
 		}
 		fail := func(code string) { writeJSON(w, http.StatusBadRequest, map[string]any{"error": code}) }
+		if f.failRefresh != "" && r.PostForm.Get("grant_type") == "refresh_token" {
+			fail(f.failRefresh)
+			return
+		}
 		switch r.PostForm.Get("grant_type") {
 		case "authorization_code":
 			challenge, ok := f.codes[r.PostForm.Get("code")]
@@ -911,5 +916,67 @@ func TestAdminRouteSaveExternalOrigin(t *testing.T) {
 	}
 	if f.server.upstreamOAuth.connected(f.route(t), &auth.Identity{UserID: userID}) {
 		t.Fatalf("the connection survived a change of the external origin")
+	}
+}
+
+// A wrong secret in the route secrets file (typing error, or the service
+// rotated it first) is a configuration error. It must not cost the users
+// their connections, which they could only renew from the LAN or VPN.
+func TestExternalOriginWrongClientSecretKeepsConnections(t *testing.T) {
+	logs := captureLog(t)
+	f := newExternalFixture(t)
+	userID, _ := f.connect(t, "user@example.com")
+	const wrong = "wrong-secret-do-not-log"
+	f.writeSecrets(t, externalTestSecretKey+"='"+wrong+"'\n")
+
+	// Within the refresh margin the still valid token keeps working.
+	f.expireToken(t, userID, time.Now().Add(time.Minute))
+	if rec := f.mcp(t, userID); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"token":"at-1"`) {
+		t.Fatalf("request with a valid token and a wrong secret: %d %s", rec.Code, rec.Body.String())
+	}
+	// Once it is expired the request fails, but not as "connect again".
+	f.expireToken(t, userID, time.Now().Add(-time.Minute))
+	if rec := f.mcp(t, userID); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "upstream_token_unavailable") {
+		t.Fatalf("request with an expired token and a wrong secret: %d %s", rec.Code, rec.Body.String())
+	}
+	stored, ok := f.server.authManager.RouteUserUpstreamOAuth("secrets", userID)
+	if !ok || stored.RefreshToken != "rt-1" {
+		t.Fatalf("a wrong client secret ended the user's connection: %+v", stored)
+	}
+	if !strings.Contains(logs.String(), "invalid_client") || strings.Contains(logs.String(), wrong) {
+		t.Fatalf("the log must name invalid_client and never the secret:\n%s", logs.String())
+	}
+
+	// With the right secret back the same connection refreshes again.
+	f.writeSecrets(t, externalTestSecretKey+"='"+externalTestSecret+"'\n")
+	if rec := f.mcp(t, userID); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"token":"at-2"`) {
+		t.Fatalf("request after the secret was corrected: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// A grant the service ended is still gone, also for a confidential client.
+	f.service.set(func() { f.service.failRefresh = "invalid_grant" })
+	f.expireToken(t, userID, time.Now().Add(-time.Minute))
+	if rec := f.mcp(t, userID); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "upstream_authorization_required") {
+		t.Fatalf("request after the grant ended: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := f.server.authManager.RouteUserUpstreamOAuth("secrets", userID); ok {
+		t.Fatalf("an ended grant kept the connection")
+	}
+}
+
+// The tokens of another client_id are useless, with or without a secret.
+func TestExternalOriginChangedClientIDEndsConnections(t *testing.T) {
+	f := newExternalFixture(t)
+	userID, _ := f.connect(t, "user@example.com")
+	route := f.route(t)
+	oauth := *route.UpstreamOAuth
+	oauth.ClientID = "another-client"
+	route.UpstreamOAuth = &oauth
+	f.expireToken(t, userID, time.Now().Add(-time.Minute))
+	if _, err := f.server.upstreamOAuth.accessToken(context.Background(), route, &auth.Identity{UserID: userID}); err != errUpstreamOAuthNotConnected {
+		t.Fatalf("expected the connection to end, got %v", err)
+	}
+	if _, ok := f.server.authManager.RouteUserUpstreamOAuth("secrets", userID); ok {
+		t.Fatalf("tokens of another client were kept")
 	}
 }

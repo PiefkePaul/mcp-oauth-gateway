@@ -321,8 +321,8 @@ const upstreamConnectionsTemplate = `
         <p class="rrc-desc">
           {{if .Connected}}<span class="pill pill-success">Verbunden</span> seit {{.ConnectedAt}}{{if .Account}} mit <strong>{{.Account}}</strong>{{end}}
           {{else}}<span class="pill pill-neutral">Nicht verbunden</span>{{end}}
-        </p>
-        {{if .LANOnly}}<p class="hint">{{$.LANOnlyHint}}</p>{{end}}
+        </p>{{if .LANOnly}}
+        <p class="hint">{{$.LANOnlyHint}}</p>{{end}}
         <div class="rrc-actions">
           <form method="post" action="/account/connections/connect">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
