@@ -30,7 +30,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid "$APP_GID" gateway \
-    && useradd --system --uid "$APP_UID" --gid "$APP_GID" --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gateway \
+    && useradd --uid "$APP_UID" --gid "$APP_GID" --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin gateway \
     && install -d -o "$APP_UID" -g "$APP_GID" -m 0750 /config /data
 
 WORKDIR /app
