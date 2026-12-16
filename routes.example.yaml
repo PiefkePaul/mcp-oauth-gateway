@@ -64,6 +64,32 @@ routes:
     upstream_oauth:
       enabled: true
 
+  # A self-hosted service in the gateway's Docker network that is OAuth
+  # protected itself and names itself (issuer, sign-in page, resource) under
+  # an address that only exists in the LAN or VPN. Browsers are sent to
+  # external_origin; the gateway's own calls to that address go to upstream
+  # instead, without TLS. Put gateway and service into a network of their own
+  # (see docker-compose.example.yaml). Connecting only works from the LAN/VPN.
+  # The client is registered by hand at the service, with the redirect URI
+  # <PUBLIC_BASE_URL>/account/connections/callback; its secret is the entry
+  # client_secret_key of the route secrets file, never a value in this file.
+  - id: secrets-manager
+    display_name: Secrets Manager
+    path_prefix: /secrets
+    upstream: http://service-backend:8080
+    upstream_mcp_path: /api/mcp
+    scopes_supported:
+      - mcp
+    access:
+      visibility: private
+      mode: admin
+    upstream_oauth:
+      enabled: true
+      external_origin: https://service.lan.example:8443
+      client_id: REPLACE_WITH_CLIENT_ID_REGISTERED_AT_THE_SERVICE
+      client_secret_key: SECRETS_MANAGER_OAUTH_CLIENT_SECRET
+      # token_endpoint_auth_method: client_secret_basic   # or client_secret_post
+
   - id: local-stdio
     display_name: Local STDIO MCP
     transport: stdio

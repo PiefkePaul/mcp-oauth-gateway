@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -76,6 +77,10 @@ type upstreamOAuthMetadata struct {
 	RevocationEndpoint    string
 	// IssParameterSupported: the authorization response carries iss (RFC 9207).
 	IssParameterSupported bool
+	// ExactIssuer: Issuer is the value the server announced, character for
+	// character, and iss is compared to it without normalization (routes
+	// with an external origin).
+	ExactIssuer bool
 }
 
 type upstreamOAuthCachedMetadata struct {
@@ -145,15 +150,51 @@ func newUpstreamOAuthManager(server *Server) *upstreamOAuthManager {
 type upstreamOAuthHostKey struct{}
 type upstreamOAuthInternalOK struct{}
 
+// upstreamOAuthScope says what the gateway's own OAuth calls for a route
+// may reach.
+type upstreamOAuthScope struct {
+	// host is the host of the route's configured upstream.
+	host string
+	// external and upstream are set for a route with an external origin:
+	// calls to external go to upstream instead, see roundTripMapped.
+	external *url.URL
+	upstream *url.URL
+}
+
+// routeExternalOrigin returns the route's upstream_oauth.external_origin,
+// nil for a route without one.
+func routeExternalOrigin(route config.Route) *url.URL {
+	raw := route.UpstreamOAuthExternalOrigin()
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return nil
+	}
+	return &url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
+}
+
 // forRoute marks ctx with the host of the route's configured upstream. Only
 // that host may be reached at an internal address; everything an upstream's
-// metadata points to has to be on the public internet.
+// metadata points to has to be on the public internet. For a route with an
+// external origin the rule is narrower, see roundTripMapped.
 func forRoute(ctx context.Context, route config.Route) context.Context {
-	host := ""
-	if parsed, err := url.Parse(route.Upstream); err == nil {
-		host = strings.ToLower(parsed.Hostname())
+	scope := upstreamOAuthScope{}
+	parsed, err := url.Parse(route.Upstream)
+	if err == nil {
+		scope.host = strings.ToLower(parsed.Hostname())
 	}
-	return context.WithValue(ctx, upstreamOAuthHostKey{}, host)
+	if route.UpstreamOAuthExternalOrigin() != "" {
+		// Never nil here, also not for a value that does not parse: such a
+		// route must not fall back to the wider rule of other routes.
+		scope.external, scope.upstream = &url.URL{}, &url.URL{}
+		if external := routeExternalOrigin(route); external != nil && err == nil && parsed.Host != "" {
+			scope.external = external
+			scope.upstream = &url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
+		}
+	}
+	return context.WithValue(ctx, upstreamOAuthHostKey{}, scope)
 }
 
 // upstreamOAuthTransport refuses connections to loopback, private and
@@ -162,6 +203,11 @@ func forRoute(ctx context.Context, route config.Route) context.Context {
 // name that resolves to an internal address is caught as well.
 type upstreamOAuthTransport struct {
 	base *http.Transport
+	// direct never uses a forward proxy. It carries the calls of routes
+	// with an external origin.
+	direct *http.Transport
+	// proxy is http.ProxyFromEnvironment outside of tests.
+	proxy func(*http.Request) (*url.URL, error)
 }
 
 func newUpstreamOAuthTransport() *upstreamOAuthTransport {
@@ -181,17 +227,23 @@ func newUpstreamOAuthTransport() *upstreamOAuthTransport {
 			return nil
 		},
 	}
-	return &upstreamOAuthTransport{base: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: upstreamOAuthHTTPTimeout,
-		MaxIdleConns:          8,
-		IdleConnTimeout:       time.Minute,
-		// One connection per request: a kept-alive connection would skip
-		// the check above for the next request to the same address.
-		DisableKeepAlives: true,
-	}}
+	t := &upstreamOAuthTransport{proxy: http.ProxyFromEnvironment}
+	build := func(proxy func(*http.Request) (*url.URL, error)) *http.Transport {
+		return &http.Transport{
+			Proxy:                 proxy,
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: upstreamOAuthHTTPTimeout,
+			MaxIdleConns:          8,
+			IdleConnTimeout:       time.Minute,
+			// One connection per request: a kept-alive connection would skip
+			// the check above for the next request to the same address.
+			DisableKeepAlives: true,
+		}
+	}
+	t.base = build(func(req *http.Request) (*url.URL, error) { return t.proxy(req) })
+	t.direct = build(nil)
+	return t
 }
 
 var carrierGradeNAT = net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
@@ -203,12 +255,15 @@ func internalAddress(ip net.IP) bool {
 
 func (t *upstreamOAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	upstreamHost, _ := ctx.Value(upstreamOAuthHostKey{}).(string)
-	internalOK := upstreamHost != "" && strings.EqualFold(req.URL.Hostname(), upstreamHost)
+	scope, _ := ctx.Value(upstreamOAuthHostKey{}).(upstreamOAuthScope)
+	if scope.external != nil {
+		return t.roundTripMapped(req, scope)
+	}
+	internalOK := scope.host != "" && strings.EqualFold(req.URL.Hostname(), scope.host)
 	if !internalOK {
 		// Behind a forward proxy the connection goes to the proxy, which
 		// resolves the name itself; the address cannot be checked here.
-		if proxyURL, err := http.ProxyFromEnvironment(req); err == nil && proxyURL != nil {
+		if proxyURL, err := t.proxy(req); err == nil && proxyURL != nil {
 			internalOK = true
 		}
 	}
@@ -216,6 +271,32 @@ func (t *upstreamOAuthTransport) RoundTrip(req *http.Request) (*http.Response, e
 		req = req.WithContext(context.WithValue(ctx, upstreamOAuthInternalOK{}, true))
 	}
 	return t.base.RoundTrip(req)
+}
+
+// roundTripMapped carries the calls of a route with an external origin. A
+// call to exactly that origin (scheme, host and port) goes to the route's
+// upstream instead, with the same path and query: the service names itself
+// under an address the gateway cannot or should not reach, and serves the
+// same paths at the upstream. Everything else but the upstream's own origin
+// is refused, since with an external origin the authorization server has to
+// be the service itself. No forward proxy is used: these calls carry the
+// authorization code, refresh tokens and the client secret in clear text.
+func (t *upstreamOAuthTransport) roundTripMapped(req *http.Request, scope upstreamOAuthScope) (*http.Response, error) {
+	if scope.upstream.Host == "" || scope.external.Host == "" {
+		return nil, errors.New("the route's upstream or external origin is invalid")
+	}
+	upstream := config.OriginOf(scope.upstream)
+	if config.OriginOf(req.URL) == config.OriginOf(scope.external) {
+		mapped := req.Clone(req.Context())
+		mapped.URL.Scheme = scope.upstream.Scheme
+		mapped.URL.Host = scope.upstream.Host
+		mapped.Host = ""
+		req = mapped
+	}
+	if config.OriginOf(req.URL) != upstream {
+		return nil, fmt.Errorf("refusing to call %s: a route with an external origin only talks to its own upstream", req.URL.Host)
+	}
+	return t.direct.RoundTrip(req.WithContext(context.WithValue(req.Context(), upstreamOAuthInternalOK{}, true)))
 }
 
 func (m *upstreamOAuthManager) lockFor(key string) *sync.Mutex {
@@ -346,7 +427,7 @@ func wellKnownURL(base *url.URL, name string, withPath bool) string {
 }
 
 func (m *upstreamOAuthManager) metadataKey(route config.Route) string {
-	return route.Upstream + "\x00" + route.NormalizedUpstreamPath
+	return route.Upstream + "\x00" + route.NormalizedUpstreamPath + "\x00" + route.UpstreamOAuthExternalOrigin()
 }
 
 func (m *upstreamOAuthManager) forgetMetadata(routeID string) {
@@ -381,6 +462,9 @@ func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route confi
 	mcpURL, err := upstreamMCPURL(route)
 	if err != nil {
 		return upstreamOAuthMetadata{}, err
+	}
+	if route.UpstreamOAuthExternalOrigin() != "" {
+		return m.discoverExternal(ctx, route, mcpURL)
 	}
 	origin := &url.URL{Scheme: mcpURL.Scheme, Host: mcpURL.Host}
 
@@ -441,16 +525,7 @@ func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route confi
 		appended.Path = suffix + "/.well-known/openid-configuration"
 		serverCandidates = append(serverCandidates, appended.String())
 	}
-	var serverDoc struct {
-		Issuer                 string   `json:"issuer"`
-		AuthorizationEndpoint  string   `json:"authorization_endpoint"`
-		TokenEndpoint          string   `json:"token_endpoint"`
-		RegistrationEndpoint   string   `json:"registration_endpoint"`
-		RevocationEndpoint     string   `json:"revocation_endpoint"`
-		CodeChallengeMethods   []string `json:"code_challenge_methods_supported"`
-		IssParameterSupported  bool     `json:"authorization_response_iss_parameter_supported"`
-		ResponseTypesSupported []string `json:"response_types_supported"`
-	}
+	var serverDoc upstreamOAuthServerDoc
 	serverFound := false
 	for _, candidate := range serverCandidates {
 		found, err := m.getJSON(ctx, candidate, &serverDoc)
@@ -500,6 +575,208 @@ func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route confi
 	return metadata, nil
 }
 
+// upstreamOAuthServerDoc is the part of the authorization server metadata
+// (RFC 8414) the gateway reads.
+type upstreamOAuthServerDoc struct {
+	Issuer                 string   `json:"issuer"`
+	AuthorizationEndpoint  string   `json:"authorization_endpoint"`
+	TokenEndpoint          string   `json:"token_endpoint"`
+	RegistrationEndpoint   string   `json:"registration_endpoint"`
+	RevocationEndpoint     string   `json:"revocation_endpoint"`
+	CodeChallengeMethods   []string `json:"code_challenge_methods_supported"`
+	IssParameterSupported  bool     `json:"authorization_response_iss_parameter_supported"`
+	ResponseTypesSupported []string `json:"response_types_supported"`
+}
+
+// checkExternalOriginURL validates an address from the metadata of a route
+// with an external origin: it has to be at exactly that origin.
+func checkExternalOriginURL(raw string, external, upstream *url.URL, what string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("upstream metadata names an invalid %s", what)
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return nil, fmt.Errorf("upstream metadata names a %s with user info or fragment", what)
+	}
+	switch config.OriginOf(parsed) {
+	case config.OriginOf(external):
+		return parsed, nil
+	case config.OriginOf(upstream):
+		return nil, fmt.Errorf("upstream metadata names the %s at the route's internal upstream address %s://%s; with upstream_oauth.external_origin it has to be at %s, the address browsers reach the service at", what, parsed.Scheme, parsed.Host, external)
+	}
+	return nil, fmt.Errorf("upstream metadata names the %s at %s://%s; with upstream_oauth.external_origin only %s is accepted", what, parsed.Scheme, parsed.Host, external)
+}
+
+// checkExternalResource validates the resource identifier of a route with
+// an external origin: the external origin with the MCP path, or with a
+// prefix of that path at a segment boundary (RFC 9728, section 3.3).
+func checkExternalResource(resource string, external *url.URL, mcpPath string) error {
+	parsed, err := url.Parse(resource)
+	if err == nil && parsed.Host != "" && parsed.User == nil && parsed.Fragment == "" && parsed.RawQuery == "" &&
+		config.OriginOf(parsed) == config.OriginOf(external) {
+		if parsed.Path == mcpPath || strings.HasPrefix(mcpPath, strings.TrimSuffix(parsed.Path, "/")+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("the upstream's protected resource metadata describes another resource (%q), expected %s or a path prefix of it", resource, external.String()+mcpPath)
+}
+
+// discoverExternal is discovery for a route with an external origin. The
+// upstream names itself, as resource, issuer and endpoints, under that
+// origin; the gateway reads the documents at the upstream (the transport
+// maps the calls) and accepts nothing that lies elsewhere. Who the issuer
+// is therefore follows from the route's configuration, not from TLS.
+func (m *upstreamOAuthManager) discoverExternal(ctx context.Context, route config.Route, mcpURL *url.URL) (upstreamOAuthMetadata, error) {
+	external := routeExternalOrigin(route)
+	upstream, err := url.Parse(route.Upstream)
+	if external == nil || err != nil {
+		return upstreamOAuthMetadata{}, fmt.Errorf("route %q has no valid upstream_oauth.external_origin", route.ID)
+	}
+	if strings.Trim(upstream.Path, "/") != "" {
+		return upstreamOAuthMetadata{}, fmt.Errorf("route %q cannot combine upstream_oauth.external_origin with a base path in upstream", route.ID)
+	}
+	upstream = &url.URL{Scheme: upstream.Scheme, Host: upstream.Host}
+	externalMCP := &url.URL{Scheme: external.Scheme, Host: external.Host, Path: route.NormalizedUpstreamPath}
+
+	// 1. Protected resource metadata (RFC 9728).
+	candidates := []string{}
+	if challenged := m.probeResourceMetadataURL(ctx, mcpURL); challenged != "" {
+		if parsed, err := url.Parse(challenged); err == nil && parsed.Host != "" && parsed.User == nil {
+			if origin := config.OriginOf(parsed); origin == config.OriginOf(external) || origin == config.OriginOf(upstream) {
+				candidates = append(candidates, parsed.String())
+			}
+		}
+	}
+	candidates = append(candidates,
+		wellKnownURL(externalMCP, "oauth-protected-resource", true),
+		wellKnownURL(externalMCP, "oauth-protected-resource", false),
+	)
+	var resourceDoc struct {
+		Resource             string   `json:"resource"`
+		AuthorizationServers []string `json:"authorization_servers"`
+	}
+	resourceFound := false
+	for _, candidate := range candidates {
+		found, err := m.getJSON(ctx, candidate, &resourceDoc)
+		if err != nil {
+			return upstreamOAuthMetadata{}, fmt.Errorf("the upstream could not be reached for OAuth discovery: %w", err)
+		}
+		if found && len(resourceDoc.AuthorizationServers) != 0 {
+			resourceFound = true
+			break
+		}
+	}
+
+	metadata := upstreamOAuthMetadata{Resource: externalMCP.String(), ExactIssuer: true}
+	issuer := external.String()
+	if resourceFound {
+		issuer = resourceDoc.AuthorizationServers[0]
+		if resourceDoc.Resource != "" {
+			if err := checkExternalResource(resourceDoc.Resource, external, route.NormalizedUpstreamPath); err != nil {
+				return upstreamOAuthMetadata{}, err
+			}
+			// Sent as it was announced (RFC 8707).
+			metadata.Resource = resourceDoc.Resource
+		}
+	}
+	issuerURL, err := checkExternalOriginURL(issuer, external, upstream, "authorization server")
+	if err != nil {
+		return upstreamOAuthMetadata{}, err
+	}
+	if issuerURL.RawQuery != "" {
+		return upstreamOAuthMetadata{}, errors.New("upstream metadata names an authorization server with a query")
+	}
+
+	// 2. Authorization server metadata (RFC 8414, OpenID Connect Discovery).
+	serverCandidates := []string{
+		wellKnownURL(issuerURL, "oauth-authorization-server", true),
+		wellKnownURL(issuerURL, "openid-configuration", true),
+	}
+	if suffix := strings.TrimRight(issuerURL.Path, "/"); suffix != "" {
+		appended := *issuerURL
+		appended.Path = suffix + "/.well-known/openid-configuration"
+		serverCandidates = append(serverCandidates, appended.String())
+	}
+	var serverDoc upstreamOAuthServerDoc
+	serverFound := false
+	for _, candidate := range serverCandidates {
+		found, err := m.getJSON(ctx, candidate, &serverDoc)
+		if err != nil {
+			return upstreamOAuthMetadata{}, fmt.Errorf("the upstream's authorization server could not be reached: %w", err)
+		}
+		if found && serverDoc.AuthorizationEndpoint != "" && serverDoc.TokenEndpoint != "" {
+			serverFound = true
+			break
+		}
+	}
+	if !serverFound {
+		return upstreamOAuthMetadata{}, fmt.Errorf("the upstream publishes no OAuth authorization server metadata (tried %s, read at the route's upstream)", strings.Join(serverCandidates, ", "))
+	}
+	// Character for character (RFC 8414 section 3.3, RFC 9207).
+	if serverDoc.Issuer != issuer {
+		return upstreamOAuthMetadata{}, fmt.Errorf("the authorization server metadata names issuer %q, expected %q", serverDoc.Issuer, issuer)
+	}
+	if !slices.Contains(serverDoc.CodeChallengeMethods, "S256") {
+		return upstreamOAuthMetadata{}, errors.New("the upstream's authorization server does not announce PKCE with S256, which the gateway requires")
+	}
+	if _, err := checkExternalOriginURL(serverDoc.AuthorizationEndpoint, external, upstream, "authorization endpoint"); err != nil {
+		return upstreamOAuthMetadata{}, err
+	}
+	if _, err := checkExternalOriginURL(serverDoc.TokenEndpoint, external, upstream, "token endpoint"); err != nil {
+		return upstreamOAuthMetadata{}, err
+	}
+	metadata.Issuer = serverDoc.Issuer
+	metadata.AuthorizationEndpoint = serverDoc.AuthorizationEndpoint
+	metadata.TokenEndpoint = serverDoc.TokenEndpoint
+	metadata.IssParameterSupported = serverDoc.IssParameterSupported
+	// Optional endpoints elsewhere are ignored, like invalid ones.
+	if serverDoc.RegistrationEndpoint != "" {
+		if _, err := checkExternalOriginURL(serverDoc.RegistrationEndpoint, external, upstream, "registration endpoint"); err == nil {
+			metadata.RegistrationEndpoint = serverDoc.RegistrationEndpoint
+		}
+	}
+	if serverDoc.RevocationEndpoint != "" {
+		if _, err := checkExternalOriginURL(serverDoc.RevocationEndpoint, external, upstream, "revocation endpoint"); err == nil {
+			metadata.RevocationEndpoint = serverDoc.RevocationEndpoint
+		}
+	}
+	return metadata, nil
+}
+
+// errUpstreamOAuthClientSecretMissing: the route names a client secret that
+// the route secrets file does not hold. The gateway then does not act as
+// that client at all, in particular not without the secret.
+var errUpstreamOAuthClientSecretMissing = errors.New("the client secret of the route's upstream OAuth client is not in the route secrets file")
+
+// configuredClient returns the client named in the route with
+// upstream_oauth.client_id. configured is false for a route without one. A
+// confidential client whose secret is missing is an error, never a public
+// client. Error texts name the key, never a value.
+func (m *upstreamOAuthManager) configuredClient(route config.Route, issuer string) (client auth.UpstreamOAuthClient, configured bool, err error) {
+	if route.UpstreamOAuth == nil {
+		return auth.UpstreamOAuthClient{}, false, nil
+	}
+	clientID := strings.TrimSpace(route.UpstreamOAuth.ClientID)
+	key := route.UpstreamOAuth.ClientSecretKey
+	if clientID == "" {
+		if key != "" {
+			return auth.UpstreamOAuthClient{}, true, errors.New("upstream_oauth.client_secret_key needs upstream_oauth.client_id")
+		}
+		return auth.UpstreamOAuthClient{}, false, nil
+	}
+	client = auth.UpstreamOAuthClient{Issuer: issuer, ClientID: clientID, AuthMethod: "none", RedirectURI: m.redirectURI()}
+	if key == "" {
+		return client, true, nil
+	}
+	secret, ok := m.server.routeSecrets.Lookup(key)
+	if !ok {
+		return auth.UpstreamOAuthClient{}, true, fmt.Errorf("%w (key %s)", errUpstreamOAuthClientSecretMissing, key)
+	}
+	client.ClientSecret = secret
+	client.AuthMethod = route.UpstreamOAuth.EffectiveTokenEndpointAuthMethod()
+	return client, true, nil
+}
+
 // client returns the gateway's client at the upstream's authorization
 // server: the one named in the route, the stored registration, or a new
 // dynamic registration. Registering again would orphan every user's grant,
@@ -507,8 +784,8 @@ func (m *upstreamOAuthManager) discoverUncached(ctx context.Context, route confi
 func (m *upstreamOAuthManager) client(ctx context.Context, route config.Route, metadata upstreamOAuthMetadata) (auth.UpstreamOAuthClient, error) {
 	ctx = forRoute(ctx, route)
 	redirectURI := m.redirectURI()
-	if configured := strings.TrimSpace(route.UpstreamOAuth.ClientID); configured != "" {
-		return auth.UpstreamOAuthClient{Issuer: metadata.Issuer, ClientID: configured, AuthMethod: "none", RedirectURI: redirectURI}, nil
+	if configured, ok, err := m.configuredClient(route, metadata.Issuer); ok {
+		return configured, err
 	}
 
 	lock := m.lockFor("register\x00" + route.ID)
@@ -519,7 +796,7 @@ func (m *upstreamOAuthManager) client(ctx context.Context, route config.Route, m
 		return stored, nil
 	}
 	if metadata.RegistrationEndpoint == "" {
-		return auth.UpstreamOAuthClient{}, errors.New("the upstream's authorization server offers no dynamic client registration; register a public client by hand and set upstream_oauth.client_id")
+		return auth.UpstreamOAuthClient{}, errors.New("the upstream's authorization server offers no dynamic client registration; register a client by hand and set upstream_oauth.client_id (and upstream_oauth.client_secret_key if it has a secret)")
 	}
 
 	name := strings.TrimSpace(m.server.cfg.AccountPortalTitle)
@@ -783,15 +1060,16 @@ func (m *upstreamOAuthManager) complete(ctx context.Context, route config.Route,
 	}
 	now := time.Now()
 	return m.server.authManager.SetRouteUserUpstreamOAuth(route.ID, pending.UserID, auth.UpstreamOAuthToken{
-		AccessToken:  token.AccessToken,
-		RefreshToken: token.RefreshToken,
-		Scope:        token.Scope,
-		Issuer:       metadata.Issuer,
-		ClientID:     client.ClientID,
-		Upstream:     mcpURL.String(),
-		ExpiresAt:    token.expiresAt(now),
-		ConnectedAt:  now.Unix(),
-		Account:      strings.TrimSpace(token.WorkspaceName),
+		AccessToken:    token.AccessToken,
+		RefreshToken:   token.RefreshToken,
+		Scope:          token.Scope,
+		Issuer:         metadata.Issuer,
+		ClientID:       client.ClientID,
+		Upstream:       mcpURL.String(),
+		ExternalOrigin: route.UpstreamOAuthExternalOrigin(),
+		ExpiresAt:      token.expiresAt(now),
+		ConnectedAt:    now.Unix(),
+		Account:        strings.TrimSpace(token.WorkspaceName),
 	})
 }
 
@@ -818,7 +1096,7 @@ func (m *upstreamOAuthManager) userToken(route config.Route, userID string) (aut
 		return auth.UpstreamOAuthToken{}, false
 	}
 	mcpURL, err := upstreamMCPURL(route)
-	if err != nil || token.Upstream != mcpURL.String() {
+	if err != nil || token.Upstream != mcpURL.String() || token.ExternalOrigin != route.UpstreamOAuthExternalOrigin() {
 		log.Printf("upstream oauth: dropping connection of user=%s, route=%s points to another upstream now", userID, route.ID)
 		_ = m.server.authManager.DeleteRouteUserUpstreamOAuth(route.ID, userID)
 		return auth.UpstreamOAuthToken{}, false
@@ -969,8 +1247,14 @@ func (m *upstreamOAuthManager) disconnect(ctx context.Context, route config.Rout
 		return nil
 	}
 	client, ok := manager.RouteUpstreamOAuthClient(route.ID)
-	if configured := strings.TrimSpace(route.UpstreamOAuth.ClientID); configured != "" {
-		client, ok = auth.UpstreamOAuthClient{Issuer: metadata.Issuer, ClientID: configured, AuthMethod: "none"}, true
+	if configured, isConfigured, err := m.configuredClient(route, metadata.Issuer); isConfigured {
+		if err != nil {
+			// Deleted here, but not revoked there: without its secret the
+			// client cannot authenticate at the revocation endpoint.
+			log.Printf("upstream oauth: tokens not revoked at the upstream route=%s err=%v", route.ID, err)
+			return nil
+		}
+		client, ok = configured, true
 	}
 	if !ok || client.ClientID != token.ClientID {
 		return nil
@@ -1014,9 +1298,22 @@ func (s *Server) upstreamOAuthConnectURL(route config.Route) string {
 // The client's gateway token is fine, so this is not a 401.
 func (s *Server) writeUpstreamAuthorizationRequired(w http.ResponseWriter, route config.Route) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusForbidden, map[string]any{
+	body := map[string]any{
 		"error":             "upstream_authorization_required",
 		"error_description": fmt.Sprintf("this MCP server needs your own account at the upstream service; open %s in a browser, connect it and try again", s.upstreamOAuthConnectURL(route)),
 		"connect_url":       s.upstreamOAuthConnectURL(route),
-	})
+	}
+	if route.UpstreamOAuthExternalOrigin() != "" {
+		body["error_description"] = fmt.Sprintf("this MCP server needs your own account at the upstream service; open %s in a browser, connect it and try again. %s", s.upstreamOAuthConnectURL(route), upstreamOAuthLANOnlyHintEN)
+		body["connect_lan_only"] = true
+		body["connect_hint"] = upstreamOAuthLANOnlyHintEN
+	}
+	writeJSON(w, http.StatusForbidden, body)
 }
+
+// A route with an external origin sends the browser to an address that only
+// exists in the local network of the service.
+const (
+	upstreamOAuthLANOnlyHintEN = "Connecting is only possible from the LAN/VPN of the service: its sign-in page is not reachable from the internet. Once connected, the server works from anywhere."
+	upstreamOAuthLANOnlyHintDE = "Verbinden nur im LAN/VPN moeglich: Die Anmeldeseite dieses Dienstes ist aus dem Internet nicht erreichbar. Nach dem Verbinden funktioniert der Server von ueberall."
+)

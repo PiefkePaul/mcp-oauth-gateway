@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -174,9 +175,111 @@ type RouteUpstreamOAuth struct {
 	// Scope is sent with the authorization request. Empty leaves the
 	// choice to the upstream.
 	Scope string `yaml:"scope,omitempty"`
-	// ClientID is a public client (no secret) registered at the upstream's
-	// authorization server with the gateway's callback URL.
+	// ClientID is a client registered by hand at the upstream's
+	// authorization server with the gateway's callback URL. Without
+	// ClientSecretKey it is a public client (no secret).
 	ClientID string `yaml:"client_id,omitempty"`
+	// ClientSecretKey makes ClientID a confidential client: it names the
+	// entry of the route secrets file that holds the client secret. The
+	// secret itself never appears in routes.yaml.
+	ClientSecretKey string `yaml:"client_secret_key,omitempty"`
+	// TokenEndpointAuthMethod is how the confidential client authenticates
+	// at the token and revocation endpoint: "client_secret_basic" (default)
+	// or "client_secret_post". Only together with ClientSecretKey.
+	TokenEndpointAuthMethod string `yaml:"token_endpoint_auth_method,omitempty"`
+	// ExternalOrigin is for an upstream inside the gateway's own network
+	// that names itself, as issuer, authorization endpoint and resource,
+	// under another origin that only browsers in the LAN or VPN reach
+	// (https://host[:port], nothing else). Browsers are sent there; the
+	// gateway's own calls to that origin go to Upstream instead, with the
+	// same path and query.
+	ExternalOrigin string `yaml:"external_origin,omitempty"`
+}
+
+// Token endpoint authentication methods of a confidential upstream client.
+const (
+	UpstreamOAuthAuthBasic = "client_secret_basic"
+	UpstreamOAuthAuthPost  = "client_secret_post"
+)
+
+// EffectiveTokenEndpointAuthMethod is the configured method, or the default
+// for a confidential client.
+func (o RouteUpstreamOAuth) EffectiveTokenEndpointAuthMethod() string {
+	if o.TokenEndpointAuthMethod != "" {
+		return o.TokenEndpointAuthMethod
+	}
+	return UpstreamOAuthAuthBasic
+}
+
+// UpstreamOAuthExternalOrigin returns the route's external origin, or ""
+// if the route has none.
+func (r Route) UpstreamOAuthExternalOrigin() string {
+	if !r.UsesUpstreamOAuth() {
+		return ""
+	}
+	return r.UpstreamOAuth.ExternalOrigin
+}
+
+// UpstreamOAuthClientSecretKey returns the route secrets key of the route's
+// confidential upstream client, or "" if it has none.
+func (r Route) UpstreamOAuthClientSecretKey() string {
+	if !r.UsesUpstreamOAuth() {
+		return ""
+	}
+	return r.UpstreamOAuth.ClientSecretKey
+}
+
+// URLOrigin is scheme, host and port of a URL in the form origins are
+// compared in: scheme and host in lower case, the scheme's default port
+// filled in.
+type URLOrigin struct {
+	Scheme string
+	Host   string
+	Port   string
+}
+
+// OriginOf returns the origin of u.
+func OriginOf(u *url.URL) URLOrigin {
+	origin := URLOrigin{Scheme: strings.ToLower(u.Scheme), Host: strings.ToLower(u.Hostname()), Port: u.Port()}
+	if origin.Port == "" {
+		switch origin.Scheme {
+		case "https":
+			origin.Port = "443"
+		case "http":
+			origin.Port = "80"
+		}
+	}
+	return origin
+}
+
+// normalizeExternalOrigin validates upstream_oauth.external_origin and
+// returns it as https://host[:port] without the default port.
+func normalizeExternalOrigin(raw string, upstream *url.URL) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" {
+		return "", errors.New("must be an origin like https://service.lan.example:8443")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return "", errors.New("must use https")
+	}
+	if parsed.User != nil {
+		return "", errors.New("must not contain user info")
+	}
+	if parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(raw, "#") {
+		return "", errors.New("must be scheme, host and port only, without path, query or fragment")
+	}
+	origin := OriginOf(parsed)
+	if origin == OriginOf(upstream) {
+		return "", errors.New("must differ from the upstream's own origin; leave it out if the upstream names itself under the address the gateway reaches it at")
+	}
+	host := origin.Host
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if origin.Port != "443" {
+		host += ":" + origin.Port
+	}
+	return "https://" + host, nil
 }
 
 // UsesUpstreamOAuth reports whether the gateway authenticates to the
@@ -585,6 +688,18 @@ func ValidateRouteSecretKeys(routes []Route) error {
 		}
 		seen[key] = route.ID
 	}
+	// A client secret under a key that is also some route's bearer key
+	// would be sent to that route's upstream as bearer.
+	for _, route := range routes {
+		key := route.UpstreamOAuthClientSecretKey()
+		if key == "" {
+			continue
+		}
+		if other, exists := seen[key]; exists {
+			return fmt.Errorf("route %q upstream_oauth.client_secret_key %q is already the route secrets key of route %q; choose another name", route.ID, key, other)
+		}
+		seen[key] = route.ID
+	}
 	return nil
 }
 
@@ -698,8 +813,11 @@ func normalizeRoute(route *Route) error {
 		oauth := *route.UpstreamOAuth
 		oauth.Scope = strings.Join(strings.Fields(oauth.Scope), " ")
 		oauth.ClientID = strings.TrimSpace(oauth.ClientID)
+		oauth.ClientSecretKey = strings.TrimSpace(oauth.ClientSecretKey)
+		oauth.TokenEndpointAuthMethod = strings.TrimSpace(oauth.TokenEndpointAuthMethod)
+		oauth.ExternalOrigin = strings.TrimSpace(oauth.ExternalOrigin)
 		switch {
-		case !oauth.Enabled && oauth.Scope == "" && oauth.ClientID == "":
+		case oauth == RouteUpstreamOAuth{}:
 			route.UpstreamOAuth = nil
 		case oauth.Enabled && route.Transport != "http":
 			return fmt.Errorf("route %q upstream_oauth is only available for http routes", route.ID)
@@ -707,6 +825,44 @@ func normalizeRoute(route *Route) error {
 			return fmt.Errorf("route %q cannot combine upstream_oauth with pass_authorization_header", route.ID)
 		default:
 			route.UpstreamOAuth = &oauth
+		}
+	}
+	if oauth := route.UpstreamOAuth; oauth != nil {
+		if oauth.ClientSecretKey != "" {
+			if !validSecretKey(oauth.ClientSecretKey) {
+				return fmt.Errorf("route %q upstream_oauth.client_secret_key may only contain A-Z, 0-9 and '_'", route.ID)
+			}
+			if oauth.ClientID == "" {
+				return fmt.Errorf("route %q upstream_oauth.client_secret_key needs upstream_oauth.client_id", route.ID)
+			}
+		}
+		switch oauth.TokenEndpointAuthMethod {
+		case "":
+		case UpstreamOAuthAuthBasic, UpstreamOAuthAuthPost:
+			if oauth.ClientSecretKey == "" {
+				return fmt.Errorf("route %q upstream_oauth.token_endpoint_auth_method needs upstream_oauth.client_secret_key", route.ID)
+			}
+		default:
+			return fmt.Errorf("route %q upstream_oauth.token_endpoint_auth_method must be %s or %s", route.ID, UpstreamOAuthAuthBasic, UpstreamOAuthAuthPost)
+		}
+		if oauth.ExternalOrigin != "" {
+			if !oauth.Enabled {
+				return fmt.Errorf("route %q upstream_oauth.external_origin needs upstream_oauth.enabled", route.ID)
+			}
+			upstreamURL, err := url.Parse(route.Upstream)
+			if err != nil {
+				return fmt.Errorf("route %q has invalid upstream URL", route.ID)
+			}
+			// The gateway reaches the external origin's paths at the
+			// upstream under the very same paths.
+			if strings.Trim(upstreamURL.Path, "/") != "" || upstreamURL.RawQuery != "" {
+				return fmt.Errorf("route %q cannot combine upstream_oauth.external_origin with a base path or query in upstream", route.ID)
+			}
+			origin, err := normalizeExternalOrigin(oauth.ExternalOrigin, upstreamURL)
+			if err != nil {
+				return fmt.Errorf("route %q upstream_oauth.external_origin %s", route.ID, err)
+			}
+			oauth.ExternalOrigin = origin
 		}
 	}
 

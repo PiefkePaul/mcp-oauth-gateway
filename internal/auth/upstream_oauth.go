@@ -34,6 +34,10 @@ type UpstreamOAuthToken struct {
 	// never sent anywhere else, also not after the route was pointed at
 	// another address.
 	Upstream string `json:"upstream"`
+	// ExternalOrigin is the route's upstream_oauth.external_origin at the
+	// time of the authorization, empty for a route without one. Tokens of
+	// another external origin belong to another issuer and resource.
+	ExternalOrigin string `json:"external_origin,omitempty"`
 	// ExpiresAt is the access token's expiry (Unix seconds), 0 if the
 	// upstream did not say.
 	ExpiresAt   int64 `json:"expires_at,omitempty"`

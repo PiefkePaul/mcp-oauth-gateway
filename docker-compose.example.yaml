@@ -91,6 +91,8 @@ services:
     networks:
       - gateway-edge
       - mcp-internal
+      # Only for a route with upstream_oauth.external_origin, see below:
+      # - service-oauth
 
   n8n-mcp:
     image: ghcr.io/czlonkowski/n8n-mcp:latest
@@ -152,3 +154,14 @@ networks:
   # Gateway and its MCP upstreams only. The upstreams publish no host ports.
   mcp-internal:
     driver: bridge
+  # Only for a route with upstream_oauth.external_origin: a network of its own
+  # for the gateway and that one service, nothing else. On it the gateway sends
+  # authorization codes, refresh tokens and the client secret to the service
+  # without TLS, and takes the service's answers as authentic. Every other
+  # container in this network could read or forge them. The service keeps its
+  # own networks; attach its backend container here in addition:
+  #   docker network create service-oauth
+  #   docker network connect service-oauth <service-backend-container>
+  # service-oauth:
+  #   name: service-oauth
+  #   external: true

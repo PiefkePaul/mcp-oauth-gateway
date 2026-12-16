@@ -446,6 +446,9 @@ routes:
       enabled: true
       # scope: ""        # optional, leer = Vorgabe des Dienstes
       # client_id: ""    # optional, leer = dynamische Registrierung
+      # client_secret_key: ""            # optional, macht client_id zum vertraulichen Client
+      # token_endpoint_auth_method: ""   # optional, client_secret_basic (Standard) oder client_secret_post
+      # external_origin: ""              # optional, siehe "Interner Upstream mit externem Login"
 ```
 
 Ablauf:
@@ -461,12 +464,52 @@ Hinweise:
 
 - Nur fuer HTTP-Routen. Upstream-Bearer (auch aus der Secrets-Datei) und `pass_authorization_header` gelten fuer solche Routen nicht; die Kombination mit `pass_authorization_header` wird abgelehnt.
 - An den Upstream gehen weder `X-Forwarded-*`-Header noch Cookies des Aufrufers.
-- Adressen aus den Metadaten des Upstreams muessen HTTPS sein; Klartext-HTTP ist nur auf dem Origin des Upstreams selbst erlaubt (interner Container). Verbindungen zu Loopback-, privaten und Link-Local-Adressen lehnt der Gateway ab, ausser sie gehen an den Host des konfigurierten Upstreams; geprueft wird beim Verbindungsaufbau, also auch fuer Namen, die auf interne Adressen zeigen. Weiterleitungen folgt der Gateway dabei nicht. Laeuft der Gateway hinter einem Forward-Proxy (`HTTPS_PROXY`), loest der Proxy die Namen auf und diese Pruefung greift nicht.
+- Adressen aus den Metadaten des Upstreams muessen HTTPS sein; Klartext-HTTP ist nur auf dem Origin des Upstreams selbst erlaubt (interner Container). Verbindungen zu Loopback-, privaten und Link-Local-Adressen lehnt der Gateway ab, ausser sie gehen an den Host des konfigurierten Upstreams (bei Routen mit `external_origin` enger, siehe unten); geprueft wird beim Verbindungsaufbau, also auch fuer Namen, die auf interne Adressen zeigen. Weiterleitungen folgt der Gateway dabei nicht. Laeuft der Gateway hinter einem Forward-Proxy (`HTTPS_PROXY`), loest der Proxy die Namen auf und diese Pruefung greift nicht.
 - Tokens sind an die Upstream-Adresse gebunden, fuer die sie ausgestellt wurden. Zeigt die Route spaeter auf eine andere Adresse, werden sie geloescht statt dorthin gesendet.
-- Bietet der Dienst keine dynamische Registrierung, legst du dort von Hand einen oeffentlichen Client (ohne Secret, mit PKCE) mit der Redirect-URI oben an und traegst dessen ID als `client_id` ein.
+- Bietet der Dienst keine dynamische Registrierung, legst du dort von Hand einen Client (mit PKCE) mit der Redirect-URI oben an und traegst dessen ID als `client_id` ein. Ohne `client_secret_key` behandelt der Gateway ihn als oeffentlichen Client ohne Secret.
+- **Vertraulicher Client.** Vergibt der Dienst fuer den Client ein Secret, nennt `client_secret_key` den Eintrag in der Routen-Secrets-Datei (`MCP_GATEWAY_ROUTE_SECRETS_FILE`), der es enthaelt, z.B. `SECRETS_MANAGER_OAUTH_CLIENT_SECRET`. Das Secret selbst steht nie in `routes.yaml`, im Dashboard, in Exporten oder im Log. Der Gateway authentifiziert sich damit am Token- und am Revocation-Endpoint, also beim Verbinden, Erneuern und Trennen, per HTTP Basic (`client_secret_basic`) oder mit `token_endpoint_auth_method: client_secret_post` im Formular. `client_secret_key` braucht `client_id`, `token_endpoint_auth_method` braucht `client_secret_key`, und der Key darf nicht zugleich der Bearer-Key einer Route sein. Fehlt der Eintrag in der Datei (oder ist keine Secrets-Datei konfiguriert), verbindet und erneuert der Gateway fuer diese Route nicht; er faellt nie auf einen oeffentlichen Client zurueck. Der Health-Check meldet den fehlenden Key.
 - Die Client-Registrierung haengt an Issuer und Redirect-URI. Aendert sich `MCP_GATEWAY_PUBLIC_BASE_URL`, registriert sich der Gateway neu und alle Nutzer muessen neu verbinden.
 - Der Health-Check hat keinen Nutzer und damit kein Token. Er prueft bei diesen Routen nur, ob Upstream und OAuth-Metadaten erreichbar sind, und zeigt deshalb "Eingeschraenkt pruefbar" statt einer Tool-Zahl.
 - Verbindungen gelten je Gateway-Nutzer. Teilen sich mehrere Personen ein Gateway-Konto, teilen sie auch dessen Verbindung zum Dienst.
+
+#### Interner Upstream mit externem Login (`external_origin`)
+
+Fuer einen selbst gehosteten Dienst, dessen MCP-Server im Docker-Netz des Gateways liegt (`http://service-backend:8080`), der sich selbst aber unter einer anderen, nur im LAN oder VPN erreichbaren Adresse meldet (`https://service.lan.example:8443` als Issuer, Anmeldeseite und Resource). Ohne weitere Angabe lehnt der Gateway so einen Dienst ab, weil Resource und Endpunkte nicht zum Upstream passen und private Adressen aus Metadaten gesperrt sind.
+
+```yaml
+routes:
+  - id: secrets-manager
+    display_name: Secrets Manager
+    path_prefix: /secrets
+    upstream: http://service-backend:8080
+    upstream_mcp_path: /api/mcp
+    access:
+      visibility: private
+      mode: admin
+    upstream_oauth:
+      enabled: true
+      external_origin: https://service.lan.example:8443
+      client_id: <beim Dienst registrierter Client>
+      client_secret_key: SECRETS_MANAGER_OAUTH_CLIENT_SECRET
+```
+
+Was `external_origin` bewirkt:
+
+- **Browser bleibt extern.** Zum Anmelden schickt der Gateway den Browser unveraendert an den `authorization_endpoint` des Dienstes am externen Ursprung. Verbinden geht deshalb nur aus dem LAN oder VPN des Dienstes; die Kontoseite, `/account/routes` (`connect_lan_only`, `connect_hint`) und die Antwort `upstream_authorization_required` sagen das dazu. Ist die Verbindung einmal hergestellt, funktioniert der MCP-Server von ueberall, auch das Erneuern der Tokens.
+- **Eigene Aufrufe gehen an den Upstream.** Alles, was der Gateway selbst am externen Ursprung abrufen muesste (Protected Resource Metadata, Authorization Server Metadata, Token- und Revocation-Endpoint), ruft er stattdessen am `upstream` auf: Schema, Host und Port werden ersetzt, Pfad und Query bleiben. Den externen Ursprung selbst kontaktiert der Gateway nie. Voraussetzung: Der Dienst bedient am internen Port dieselben Pfade wie extern und nennt in seinen Metadaten unabhaengig vom `Host`-Header seine externe Adresse.
+- **Nur dieser eine Ursprung.** Issuer, Authorization- und Token-Endpoint muessen exakt am `external_origin` liegen (Schema, Host und Port). Der interne Ursprung, ein anderer Port, `http`, ein dritter Host oder ein oeffentlicher fremder Authorization-Server werden mit einer Fehlermeldung abgelehnt, die das Gateway-Log und der Health-Check zeigen. Ein Revocation- oder Registrierungs-Endpoint an anderer Stelle wird ignoriert. Fuer solche Routen erreicht der Gateway bei OAuth-Aufrufen ausschliesslich den Ursprung des Upstreams, auch keinen anderen Port desselben Hosts, und nutzt dafuer nie einen Forward-Proxy (`HTTPS_PROXY`/`HTTP_PROXY`).
+- **Issuer und Resource bleiben extern.** `resource` muss `external_origin` plus MCP-Pfad sein oder ein Pfad-Praefix davon an Segmentgrenzen (RFC 9728) und geht so, wie der Dienst es meldet, in Authorize- und Token-Request (RFC 8707). Der Issuer aus den Metadaten und `iss` in der Antwort des Dienstes werden Zeichen fuer Zeichen verglichen, ohne Normalisierung (RFC 9207). Kuendigt der Dienst `iss` an, ist es Pflicht.
+- **Aenderung trennt alle.** Tokens und der Metadaten-Cache sind an den `external_origin` gebunden. Wird er geaendert oder entfernt, verwirft der Gateway beides und alle Nutzer verbinden neu.
+
+Regeln fuer das Feld: nur `https`, nur Schema, Host und Port (kein Pfad, keine Query, keine Nutzerangabe), ungleich dem Ursprung des Upstreams, nur zusammen mit `enabled: true`. `:443` wird weggelassen. Der `upstream` darf dann keinen Basispfad haben. Routen ohne `external_origin` verhalten sich unveraendert.
+
+**Sicherheit: eigenes Docker-Netz.** Das ist eine bewusste Abweichung von RFC 8414 und OAuth 2.1. Die Echtheit des Issuers ergibt sich hier aus der Konfiguration der Route, nicht aus TLS, und Authorization Code, Refresh-Token und Client-Secret laufen unverschluesselt ueber das Docker-Netz zum Dienst. Jeder weitere Container in diesem Netz koennte mitlesen oder sich als Dienst ausgeben. Gateway und Dienst gehoeren deshalb in ein eigenes Netz, in dem sonst nichts haengt; der Gateway kann das nicht pruefen. Ein Beispiel steht auskommentiert in `docker-compose.example.yaml` (`service-oauth`).
+
+Weitere Hinweise:
+
+- Der Client wird beim Dienst von Hand registriert, mit der Redirect-URI `<PUBLIC_BASE_URL>/account/connections/callback`.
+- Liegt der externe Ursprung auf einer privaten IP statt auf einem Namen, gehoert diese Adresse in fremden Netzen einem fremden Geraet. Schutz ist dann allein das Zertifikat des Dienstes: Zertifikatswarnungen beim Anmelden nicht wegklicken. Ein Hostname ist robuster.
+- Nicht unterstuetzt: ein abweichender `Host`-Header fuer die internen Aufrufe, direkte Aufrufe des externen Ursprungs (auch nicht mit eigener CA) und Client-ID-Metadaten-Dokumente.
 
 ### Upstream Bearer aus einer Secrets-Datei
 
@@ -588,7 +631,7 @@ curl -H "Authorization: Bearer mgw_..." https://mcp.example.com/account/routes
 - **Was in der Liste steht:** jede Route, die die Zugriffsregeln (`mode`, Allow- und Deny-Listen) dem Nutzer erlauben, und fuer die der vorgelegte Token gilt. Ein persoenlicher Token gilt gateway-weit und sieht alle erlaubten Routen. Ein OAuth Access Token ist an einen MCP-Server gebunden und sieht nur dessen Route. Mit `MCP_GATEWAY_ALLOW_UNBOUND_TOKENS=true` gilt wie am Proxy: ein OAuth Token ohne Bindung sieht dann alle erlaubten Routen. Wer keine Route nutzen darf, bekommt `200` mit leerer Liste.
 - **Was nicht in der Liste steht:** Upstream Bearer, `forward_headers`, Zugriffslisten und Fehlerdetails der Checks. Die Upstream-Adresse (`upstream`) sieht nur die Browser-Sitzung eines Admins, kein Token, auch nicht der eines Admins.
 - **`description`** ist das Notizfeld der Route, **`resource_documentation`** der Doku-Link; beide fehlen, wenn sie leer sind.
-- **`upstream_oauth`** steht nur bei Routen mit Upstream OAuth: `connected` sagt, ob der Nutzer dort ein Konto verbunden hat, `connect_url` nennt die Seite dafuer. Ohne Verbindung antwortet die Route mit `403 upstream_authorization_required`.
+- **`upstream_oauth`** steht nur bei Routen mit Upstream OAuth: `connected` sagt, ob der Nutzer dort ein Konto verbunden hat; bei Routen mit `external_origin` kommen `connect_lan_only: true` und `connect_hint` dazu (Verbinden nur im LAN/VPN des Dienstes). `connect_url` nennt die Seite dafuer. Ohne Verbindung antwortet die Route mit `403 upstream_authorization_required`.
 - **Aenderungen billig erkennen:** Die Antwort traegt einen `ETag` (auch als Feld `etag`). Mit `If-None-Match: <etag>` antwortet der Gateway `304 Not Modified` ohne Body, solange sich die Liste nicht geaendert hat. In den ETag gehen alle Felder ein ausser Zeitpunkt und Latenz des letzten Checks; ein Wechsel von Status oder Tool-Anzahl aendert ihn also. Die Anmeldung wird auch bei `If-None-Match` geprueft. Die Antwort ist mit `Cache-Control: private, no-cache` markiert und gehoert nicht in gemeinsame Caches.
 
 Der oeffentliche Katalog `/?format=json` bleibt unveraendert und listet weiter nur nicht-private Routen, mit oder ohne Anmeldung. Er nennt den neuen Endpunkt im Feld `account_routes_url`.

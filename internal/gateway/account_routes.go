@@ -45,6 +45,10 @@ type accountRouteEntry struct {
 type accountRouteUpstreamOAuth struct {
 	Connected  bool   `json:"connected"`
 	ConnectURL string `json:"connect_url"`
+	// ConnectLANOnly and ConnectHint are set for a route whose service
+	// signs users in at an address that only exists in its own network.
+	ConnectLANOnly bool   `json:"connect_lan_only,omitempty"`
+	ConnectHint    string `json:"connect_hint,omitempty"`
 }
 
 func (s *Server) handleAccountRoutes(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +169,10 @@ func (s *Server) accountRouteEntry(route config.Route, identity *auth.Identity, 
 		entry.UpstreamOAuth = &accountRouteUpstreamOAuth{
 			Connected:  s.upstreamOAuth.connected(route, identity),
 			ConnectURL: s.upstreamOAuthConnectURL(route),
+		}
+		if route.UpstreamOAuthExternalOrigin() != "" {
+			entry.UpstreamOAuth.ConnectLANOnly = true
+			entry.UpstreamOAuth.ConnectHint = upstreamOAuthLANOnlyHintEN
 		}
 	}
 	if showUpstream {
