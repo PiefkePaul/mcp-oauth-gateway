@@ -1,6 +1,6 @@
 # Gitea – verbindliche Hinweise für dieses Repo
 
-Stand 18.11.2026. Gilt für Menschen und KI-Agenten (Claude, Claude Code, Codex, ChatGPT). Geht älteren Angaben in README, CLAUDE.md oder AGENTS.md vor (z. B. „GitHub ist Hauptquelle“, „ghcr.io“).
+Stand 20.12.2026. Gilt für Menschen und KI-Agenten (Claude, Claude Code, Codex, ChatGPT). Geht älteren Angaben in README, CLAUDE.md oder AGENTS.md vor (z. B. „GitHub ist Hauptquelle“, „ghcr.io“).
 
 ## Auf einen Blick
 
@@ -32,8 +32,14 @@ Stand 18.11.2026. Gilt für Menschen und KI-Agenten (Claude, Claude Code, Codex,
 - Änderungen immer auf einem Branch mit PR in Gitea. Gemergt wird von Paul oder mit seinem ausdrücklichen Go.
 - Merges deployen nie automatisch. Deploy per Hand auf eine feste `sha-…`-Version, Rollback = vorige `sha-…`.
 - Die Instanz auf der NAS ist seit dem 24.11.2026 ein Portainer-Stack (Stack `mcp`, Issue #27). Deploy = Image vorab auf der NAS ziehen, im Stack-Editor den `sha-…`-Tag ändern, „Update the stack“ **ohne** „Re-pull image“ (der Stack enthält lokal gebaute Images, ein Re-pull bricht ab). Kein `docker compose up` mehr im alten Projektordner.
-- Das Update erstellt alle Container des Stacks neu, also auch die MCP-Server. Nur nach Pauls Go für genau diesen Tag-Wechsel.
-- Der Portainer-MCP läuft hinter diesem Gateway und dem Reverse Proxy: die Stacks `mcp` und `proxy` nie über diesen MCP ändern.
+- Das Update kann alle Container des Stacks neu erstellen, also auch die MCP-Server (am 10.12.2026 im Stack-Editor so geschehen). Bei den Updates vom 16.12.2026 über die API wurde nur der Gateway neu erstellt. Nur nach Pauls Go für genau diesen Tag-Wechsel.
+- Der Portainer-MCP läuft hinter diesem Gateway und dem Reverse Proxy. Den Stack `mcp` darf ein Agent seit dem 16.12.2026 trotzdem über diesen MCP ändern (Pauls Vorgabe), unter diesen Bedingungen:
+  - Pauls Go für genau diese Änderung liegt vor, das Image ist vorab auf der NAS gezogen, `routes.yaml` und `auth-store.enc` sind gesichert.
+  - Der Rückweg ist geklärt, bevor der Aufruf rausgeht: Rollback-Tag notiert und Paul erreichbar. Kommt der Gateway nach dem Update nicht hoch, sind die Portainer-Route und der Gitea-Connector weg. Zurückstellen kann dann nur Paul in der Portainer-Oberfläche.
+  - Aufruf `updateLocalStack` mit der **ganzen** Stack-Datei, direkt vorher frisch geholt und nur an der gewollten Stelle geändert, `pullImage: false`, `prune: false`. Hat der Stack Variablen, gehen sie unverändert mit (derzeit hat er keine).
+  - Der Aufruf kann abreißen, weil der Gateway dabei neu erstellt wird. Bisher kam die Antwort jedes Mal an. Bleibt sie aus: nicht blind wiederholen, sondern zuerst Version der Stack-Datei und laufenden Tag prüfen.
+  - Danach wie immer prüfen: `/healthz`, Startzeile im Log, 401 mit `resource_metadata` auf den Routen.
+- Den Stack `proxy` weiterhin nie über diesen MCP ändern. Dafür gibt es keine Erfahrung, und ein Fehler dort nimmt zusätzlich alle anderen Dienste hinter dem Proxy mit.
 - Allgemeine Hinweise zum Betrieb als Stack: `README.md`, Abschnitt „Betrieb als Portainer-Stack“. Interne Details: NAS-Wiki `infrastruktur/portainer` und `services/mcp-oauth-gateway/konfiguration`.
 
 ## CI (Gitea Actions)
