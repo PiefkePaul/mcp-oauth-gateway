@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,38 +22,41 @@ import (
 )
 
 type dashboardData struct {
-	Title               string
-	AdminEmail          string
-	Notice              string
-	Error               string
-	CSRFToken           string
-	PublicBaseURL       string
-	RoutesPath          string
-	SelfSignupEnabled   bool
-	ActiveTab           string
-	ShowRouteEditor     bool
-	DockerEnabled       bool
-	DockerHost          string
-	DockerNetworks      string
-	DockerError         string
-	BuildEnabled        bool
-	BuildMaxMB          int64
-	BuildHosts          string
-	BuildBaseImages     string
-	StdioInstallEnabled bool
-	StdioInstallMaxMB   int64
-	StdioInstallStore   string
-	Routes              []dashboardRouteView
-	Deployments         []dashboardDeploymentView
-	Users               []dashboardUserView
-	Groups              []dashboardGroupView
-	Clients             []dashboardClientView
-	SelectedUser        *dashboardUserDetailView
-	SelectedRoute       routeFormData
-	SelectedHealth      healthView
-	DeploymentForm      deploymentFormData
-	BuildForm           artifactBuildFormData
-	StdioInstallForm    stdioInstallFormData
+	Title      string
+	AdminEmail string
+	Notice     string
+	Error      string
+	CSRFToken  string
+	// UnboundTokensRefused says that personal tokens without routes are
+	// refused, so the user detail can mark them.
+	UnboundTokensRefused bool
+	PublicBaseURL        string
+	RoutesPath           string
+	SelfSignupEnabled    bool
+	ActiveTab            string
+	ShowRouteEditor      bool
+	DockerEnabled        bool
+	DockerHost           string
+	DockerNetworks       string
+	DockerError          string
+	BuildEnabled         bool
+	BuildMaxMB           int64
+	BuildHosts           string
+	BuildBaseImages      string
+	StdioInstallEnabled  bool
+	StdioInstallMaxMB    int64
+	StdioInstallStore    string
+	Routes               []dashboardRouteView
+	Deployments          []dashboardDeploymentView
+	Users                []dashboardUserView
+	Groups               []dashboardGroupView
+	Clients              []dashboardClientView
+	SelectedUser         *dashboardUserDetailView
+	SelectedRoute        routeFormData
+	SelectedHealth       healthView
+	DeploymentForm       deploymentFormData
+	BuildForm            artifactBuildFormData
+	StdioInstallForm     stdioInstallFormData
 	// SecretBrokerEnabled: a global upstream bearer typed into the admin
 	// form goes to the token broker, the gateway stores none.
 	SecretBrokerEnabled bool
@@ -103,6 +107,7 @@ type dashboardUserView struct {
 	GroupIDs    []string
 	Groups      string
 	DeviceCount int
+	TokenCount  int
 	CreatedAt   string
 	UpdatedAt   string
 
@@ -119,9 +124,22 @@ type dashboardUserDetailView struct {
 	CreatedAt string
 	UpdatedAt string
 	Devices   []dashboardUserDeviceView
+	Tokens    []dashboardUserTokenView
 
 	SecondFactorEnabled  bool
 	SecondFactorRequired bool
+}
+
+// dashboardUserTokenView is one personal token of a user in the admin area.
+// It never carries the token itself, the store only holds its hash.
+type dashboardUserTokenView struct {
+	ID         string
+	Name       string
+	Resources  []string
+	Unbound    bool
+	CreatedAt  string
+	ExpiresAt  string
+	LastUsedAt string
 }
 
 type dashboardUserDeviceView struct {
@@ -1017,6 +1035,36 @@ func (s *Server) handleAdminUserDeviceDelete(w http.ResponseWriter, r *http.Requ
 	http.Redirect(w, r, adminUserRedirectURL(userID, "Device access revoked", ""), http.StatusFound)
 }
 
+// handleAdminUserTokenDelete revokes one personal token of a user. The page
+// asks for confirmation in two steps, like the other revoke buttons.
+func (s *Server) handleAdminUserTokenDelete(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	if !s.authManager.ValidateCSRF(r) {
+		http.Error(w, "invalid CSRF token", http.StatusBadRequest)
+		return
+	}
+
+	userID := strings.TrimSpace(r.FormValue("user_id"))
+	if err := s.authManager.RevokeUserPersonalAccessToken(userID, r.FormValue("token_id")); err != nil {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
+		return
+	}
+	log.Printf("admin %s revoked a personal token of user %s", identity.UserID, userID)
+	http.Redirect(w, r, adminUserRedirectURL(userID, "Bearer Token widerrufen", ""), http.StatusFound)
+}
+
 func (s *Server) handleAdminGroupCreate(w http.ResponseWriter, r *http.Request) {
 	identity, ok := s.requireAdmin(w, r)
 	if !ok {
@@ -1586,6 +1634,7 @@ func (s *Server) renderAdminDashboard(w http.ResponseWriter, r *http.Request, id
 			GroupIDs:    user.GroupIDs,
 			Groups:      strings.Join(user.GroupNames, ", "),
 			DeviceCount: len(devices),
+			TokenCount:  len(s.authManager.ListUserPersonalAccessTokens(user.ID)),
 			CreatedAt:   user.CreatedAt.Format("2006-01-02 15:04"),
 			UpdatedAt:   user.UpdatedAt.Format("2006-01-02 15:04"),
 
@@ -1661,39 +1710,40 @@ func (s *Server) renderAdminDashboard(w http.ResponseWriter, r *http.Request, id
 	}
 
 	data := dashboardData{
-		Title:               s.cfg.AccountPortalTitle + " Admin",
-		AdminEmail:          identity.Email,
-		Notice:              notice,
-		Error:               errText,
-		CSRFToken:           csrfToken,
-		PublicBaseURL:       s.cfg.PublicBaseURL,
-		RoutesPath:          s.cfg.RoutesPath,
-		SelfSignupEnabled:   s.cfg.AllowSelfSignup,
-		ActiveTab:           adminActiveTab(r),
-		ShowRouteEditor:     errText != "" || len(routes) == 0 || strings.TrimSpace(r.URL.Query().Get("route")) != "" || r.URL.Query().Get("new") == "1",
-		DockerEnabled:       s.cfg.DockerManagement.Enabled,
-		DockerHost:          s.cfg.DockerManagement.Host,
-		DockerNetworks:      strings.Join(s.cfg.DockerManagement.DefaultNetworks, ", "),
-		DockerError:         dockerErr,
-		BuildEnabled:        s.cfg.BuildManagement.Enabled,
-		BuildMaxMB:          s.cfg.BuildManagement.MaxArtifactBytes >> 20,
-		BuildHosts:          strings.Join(s.cfg.BuildManagement.AllowedDownloadHosts, ", "),
-		BuildBaseImages:     strings.Join(s.cfg.BuildManagement.AllowedBaseImages, ", "),
-		StdioInstallEnabled: s.cfg.StdioInstaller.Enabled,
-		StdioInstallMaxMB:   s.cfg.StdioInstaller.MaxArtifactBytes >> 20,
-		StdioInstallStore:   s.cfg.StdioInstaller.StoreDir,
-		Routes:              routeViews,
-		Deployments:         deploymentViews,
-		Users:               userViews,
-		Groups:              groupViews,
-		Clients:             clientViews,
-		SelectedUser:        selectedUser,
-		SelectedRoute:       selected,
-		SelectedHealth:      s.healthViewFor(selected.OriginalID, true),
-		DeploymentForm:      newDeploymentFormData(s.cfg.DockerManagement),
-		BuildForm:           newArtifactBuildFormData(s.cfg.BuildManagement),
-		StdioInstallForm:    newStdioInstallFormData(),
-		SecretBrokerEnabled: s.secretBroker != nil,
+		Title:                s.cfg.AccountPortalTitle + " Admin",
+		AdminEmail:           identity.Email,
+		Notice:               notice,
+		Error:                errText,
+		CSRFToken:            csrfToken,
+		UnboundTokensRefused: !s.cfg.Auth.AllowUnboundPersonalTokens,
+		PublicBaseURL:        s.cfg.PublicBaseURL,
+		RoutesPath:           s.cfg.RoutesPath,
+		SelfSignupEnabled:    s.cfg.AllowSelfSignup,
+		ActiveTab:            adminActiveTab(r),
+		ShowRouteEditor:      errText != "" || len(routes) == 0 || strings.TrimSpace(r.URL.Query().Get("route")) != "" || r.URL.Query().Get("new") == "1",
+		DockerEnabled:        s.cfg.DockerManagement.Enabled,
+		DockerHost:           s.cfg.DockerManagement.Host,
+		DockerNetworks:       strings.Join(s.cfg.DockerManagement.DefaultNetworks, ", "),
+		DockerError:          dockerErr,
+		BuildEnabled:         s.cfg.BuildManagement.Enabled,
+		BuildMaxMB:           s.cfg.BuildManagement.MaxArtifactBytes >> 20,
+		BuildHosts:           strings.Join(s.cfg.BuildManagement.AllowedDownloadHosts, ", "),
+		BuildBaseImages:      strings.Join(s.cfg.BuildManagement.AllowedBaseImages, ", "),
+		StdioInstallEnabled:  s.cfg.StdioInstaller.Enabled,
+		StdioInstallMaxMB:    s.cfg.StdioInstaller.MaxArtifactBytes >> 20,
+		StdioInstallStore:    s.cfg.StdioInstaller.StoreDir,
+		Routes:               routeViews,
+		Deployments:          deploymentViews,
+		Users:                userViews,
+		Groups:               groupViews,
+		Clients:              clientViews,
+		SelectedUser:         selectedUser,
+		SelectedRoute:        selected,
+		SelectedHealth:       s.healthViewFor(selected.OriginalID, true),
+		DeploymentForm:       newDeploymentFormData(s.cfg.DockerManagement),
+		BuildForm:            newArtifactBuildFormData(s.cfg.BuildManagement),
+		StdioInstallForm:     newStdioInstallFormData(),
+		SecretBrokerEnabled:  s.secretBroker != nil,
 	}
 
 	renderAdminHTML(w, status, data)
@@ -1724,6 +1774,30 @@ func (s *Server) dashboardSelectedUser(r *http.Request) *dashboardUserDetailView
 			RefreshExpiresAt: device.RefreshExpiresAt.Format("2006-01-02 15:04"),
 		})
 	}
+	tokens := s.authManager.ListUserPersonalAccessTokens(user.ID)
+	tokenViews := make([]dashboardUserTokenView, 0, len(tokens))
+	for _, token := range tokens {
+		resources := token.Resources
+		if len(resources) == 0 && token.Resource != "" {
+			resources = []string{token.Resource}
+		}
+		view := dashboardUserTokenView{
+			ID:         token.ID,
+			Name:       token.Name,
+			Resources:  resources,
+			Unbound:    len(resources) == 0,
+			CreatedAt:  token.CreatedAt.Format("2006-01-02 15:04"),
+			ExpiresAt:  "ohne Ablauf",
+			LastUsedAt: "noch nie",
+		}
+		if !token.ExpiresAt.IsZero() {
+			view.ExpiresAt = token.ExpiresAt.Format("2006-01-02 15:04")
+		}
+		if !token.LastUsedAt.IsZero() {
+			view.LastUsedAt = token.LastUsedAt.Format("2006-01-02 15:04")
+		}
+		tokenViews = append(tokenViews, view)
+	}
 	return &dashboardUserDetailView{
 		ID:        user.ID,
 		Email:     user.Email,
@@ -1733,6 +1807,7 @@ func (s *Server) dashboardSelectedUser(r *http.Request) *dashboardUserDetailView
 		CreatedAt: user.CreatedAt.Format("2006-01-02 15:04"),
 		UpdatedAt: user.UpdatedAt.Format("2006-01-02 15:04"),
 		Devices:   deviceViews,
+		Tokens:    tokenViews,
 
 		SecondFactorEnabled:  user.SecondFactorEnabled,
 		SecondFactorRequired: user.SecondFactorRequired,
@@ -3659,7 +3734,7 @@ const adminDashboardTemplate = `
         </div>
         <div class="table-card">
           <table>
-            <thead><tr><th>Email</th><th>Rolle</th><th>Gruppen</th><th>Clients</th><th></th></tr></thead>
+            <thead><tr><th>Email</th><th>Rolle</th><th>Gruppen</th><th>Clients</th><th>Tokens</th><th></th></tr></thead>
             <tbody>
             {{range .Users}}
               <tr>
@@ -3667,6 +3742,7 @@ const adminDashboardTemplate = `
                 <td>{{if .IsAdmin}}<span class="pill pill-info">Admin</span>{{else}}<span class="pill pill-neutral">Nutzer</span>{{end}} {{if .SecondFactorEnabled}}<span class="pill pill-success">2FA</span>{{else if .SecondFactorRequired}}<span class="pill pill-warning">2FA fehlt</span>{{end}}</td>
                 <td>{{if .Groups}}{{.Groups}}{{else}}<span class="hint">keine</span>{{end}}</td>
                 <td class="mono">{{.DeviceCount}}</td>
+                <td class="mono">{{.TokenCount}}</td>
                 <td style="text-align:right;"><a class="btn btn-sm btn-ghost" href="/admin?tab=users&amp;user={{.ID}}">Details</a></td>
               </tr>
             {{else}}
@@ -3813,6 +3889,47 @@ const adminDashboardTemplate = `
                   </table>
                 {{else}}
                   <p class="hint" style="margin-top:.7rem;">Dieser Nutzer hat noch keine OAuth-Clients autorisiert.</p>
+                {{end}}
+              </details>
+
+              <details open>
+                <summary>Bearer Tokens</summary>
+                {{if .Tokens}}
+                  <table style="margin-top:.8rem;">
+                    <thead><tr><th>Token</th><th>Routen</th><th>Zuletzt</th><th>Gueltig bis</th><th></th></tr></thead>
+                    <tbody>
+                      {{range .Tokens}}
+                        <tr>
+                          <td><div class="row-title">{{.Name}}</div><div class="row-sub">Erstellt: {{.CreatedAt}}</div></td>
+                          <td>
+                            {{if .Unbound}}
+                              {{if $.UnboundTokensRefused}}<span class="pill pill-danger">ohne Routen, wird abgelehnt</span>{{else}}<span class="pill pill-warning">alle Routen (alter Token)</span>{{end}}
+                            {{else}}
+                              {{range .Resources}}<div class="row-sub mono" style="word-break:break-all;">{{.}}</div>{{end}}
+                            {{end}}
+                          </td>
+                          <td>{{.LastUsedAt}}</td>
+                          <td>{{.ExpiresAt}}</td>
+                          <td>
+                            <form method="post" action="/admin/users/tokens/delete">
+                              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                              <input type="hidden" name="user_id" value="{{$selected.ID}}">
+                              <input type="hidden" name="token_id" value="{{.ID}}">
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">Widerrufen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Bearer Token <strong>{{.Name}}</strong> von <strong>{{$selected.Email}}</strong> wirklich widerrufen? Er ist sofort ung&uuml;ltig und l&auml;sst sich nicht wiederherstellen. Alles, was ihn nutzt, braucht einen neuen Token.</p>
+    <button type="submit" class="btn btn-sm btn-danger">Ja, widerrufen</button>
+  </div>
+</details>
+                            </form>
+                          </td>
+                        </tr>
+                      {{end}}
+                    </tbody>
+                  </table>
+                {{else}}
+                  <p class="hint" style="margin-top:.7rem;">Dieser Nutzer hat keine Bearer Tokens.</p>
                 {{end}}
               </details>
             </div>

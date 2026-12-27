@@ -126,6 +126,8 @@ Ein OAuth-Token gilt nur fuer den einen MCP-Server, fuer den es ausgestellt wurd
 
 Persoenliche Bearer-Tokens aus dem Konto-Portal gelten nur auf den Routen, die beim Erstellen angekreuzt wurden (mindestens eine, eine Option "alle" gibt es nicht). Tokens aus der Zeit davor haben keine Routenliste und gelten weiter auf allen Routen des Nutzers, solange `MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS=true` ist; die Kontoseite markiert sie als "alle Routen (alter Token)". Empfohlener Ablauf: alte Tokens durch neue mit Routenauswahl ersetzen, dann den Schalter auf `false` setzen. Danach werden Tokens ohne Routenliste abgelehnt.
 
+Admins sehen im Admin-Bereich unter Benutzer, Details, die Bearer-Tokens eines Nutzers mit Name, Routen, Erstellung, Ablauf und letzter Nutzung und koennen einzelne widerrufen. Den Token selbst zeigt die Seite nie, im Store liegt nur sein Hash. Tokens ohne Routenliste sind dort markiert; so laesst sich vor dem Umstellen des Schalters pruefen, wer noch einen alten Token hat.
+
 Ein Passwortwechsel und ein Passwort-Reset durch einen Admin beenden alle Browser-Sitzungen und alle OAuth-Logins des Nutzers. Persoenliche Bearer-Tokens werden mit widerrufen, wenn das vorbelegte Ankreuzfeld gesetzt bleibt.
 
 ### Browser-Sitzungen
