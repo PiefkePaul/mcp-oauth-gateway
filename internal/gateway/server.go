@@ -88,28 +88,35 @@ func New(cfg *config.Config, authManager *auth.Manager) (*Server, error) {
 	return server, nil
 }
 
+// authConfigFor translates the gateway configuration into the one of the
+// auth manager.
+func authConfigFor(cfg *config.Config) auth.Config {
+	return auth.Config{
+		StorePath:                  cfg.Auth.StorePath,
+		MasterKey:                  cfg.Auth.MasterKey,
+		AccessTokenTTL:             cfg.Auth.AccessTokenTTL,
+		TrustedProxies:             cfg.Auth.TrustedProxies,
+		ClientIPHeader:             cfg.Auth.ClientIPHeader,
+		RefreshTokenTTL:            cfg.Auth.RefreshTokenTTL,
+		RefreshTokenReuseGrace:     cfg.Auth.RefreshTokenReuseGrace,
+		AuthorizationCodeTTL:       cfg.Auth.AuthorizationCodeTTL,
+		SessionTTL:                 cfg.Auth.SessionTTL,
+		PublicBaseURL:              cfg.PublicBaseURL,
+		PortalTitle:                cfg.AccountPortalTitle,
+		AllowSelfSignup:            cfg.AllowSelfSignup,
+		BootstrapEmail:             cfg.BootstrapEmail,
+		BootstrapPassword:          cfg.BootstrapPassword,
+		AllowedEmails:              cfg.AllowedEmails,
+		AllowedEmailDomains:        cfg.AllowedEmailDomains,
+		AllowedRedirectOrigins:     cfg.Auth.AllowedRedirectOrigins,
+		AllowUnboundTokens:         cfg.Auth.AllowUnboundTokens,
+		RequireBoundPersonalTokens: !cfg.Auth.AllowUnboundPersonalTokens,
+		LazyClientRegistration:     cfg.Auth.LazyClientRegistration,
+	}
+}
+
 func Run(cfg *config.Config) error {
-	authManager, err := auth.NewManager(auth.Config{
-		StorePath:              cfg.Auth.StorePath,
-		MasterKey:              cfg.Auth.MasterKey,
-		AccessTokenTTL:         cfg.Auth.AccessTokenTTL,
-		TrustedProxies:         cfg.Auth.TrustedProxies,
-		ClientIPHeader:         cfg.Auth.ClientIPHeader,
-		RefreshTokenTTL:        cfg.Auth.RefreshTokenTTL,
-		RefreshTokenReuseGrace: cfg.Auth.RefreshTokenReuseGrace,
-		AuthorizationCodeTTL:   cfg.Auth.AuthorizationCodeTTL,
-		SessionTTL:             cfg.Auth.SessionTTL,
-		PublicBaseURL:          cfg.PublicBaseURL,
-		PortalTitle:            cfg.AccountPortalTitle,
-		AllowSelfSignup:        cfg.AllowSelfSignup,
-		BootstrapEmail:         cfg.BootstrapEmail,
-		BootstrapPassword:      cfg.BootstrapPassword,
-		AllowedEmails:          cfg.AllowedEmails,
-		AllowedEmailDomains:    cfg.AllowedEmailDomains,
-		AllowedRedirectOrigins: cfg.Auth.AllowedRedirectOrigins,
-		AllowUnboundTokens:     cfg.Auth.AllowUnboundTokens,
-		LazyClientRegistration: cfg.Auth.LazyClientRegistration,
-	})
+	authManager, err := auth.NewManager(authConfigFor(cfg))
 	if err != nil {
 		return err
 	}

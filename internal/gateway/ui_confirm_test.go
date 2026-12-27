@@ -56,7 +56,7 @@ func TestAccountPageListsConnections(t *testing.T) {
 func TestAccountPageAsksBeforeRevokingAToken(t *testing.T) {
 	server := newTestServer(t)
 	_, cookies := loginTestUser(t, server, "user@example.com")
-	if rec := browserRequest(server, http.MethodPost, "/account/tokens/create", cookies, url.Values{"name": {"CI"}, "expires_days": {"30"}}); rec.Code >= 400 {
+	if rec := browserRequest(server, http.MethodPost, "/account/tokens/create", cookies, url.Values{"name": {"CI"}, "expires_days": {"30"}, "resources": {"https://mcp.example.com/n8n/mcp"}}); rec.Code >= 400 {
 		t.Fatalf("create token: %d", rec.Code)
 	}
 	body := browserRequest(server, http.MethodGet, "/account", cookies, nil).Body.String()
