@@ -136,7 +136,7 @@ func TestListOAuthClientsMarksRefusedClientsAndCountsLogins(t *testing.T) {
 	}
 	manager.mu.Lock()
 	for token, record := range manager.data.AccessTokens {
-		if token == first.AccessToken {
+		if token == tokenKey(first.AccessToken) {
 			record.ExpiresAt = time.Now().Add(-time.Minute).Unix()
 		}
 	}

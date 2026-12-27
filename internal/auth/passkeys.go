@@ -694,7 +694,7 @@ func (m *Manager) HandleAccountPasskeyRegisterFinish(w http.ResponseWriter, r *h
 	if first {
 		keepSession := ""
 		if keepSession = m.sessionToken(r); keepSession != "" {
-			if session, ok := m.data.Sessions[keepSession]; ok {
+			if session, ok := m.data.Sessions[tokenKey(keepSession)]; ok {
 				session.SecondFactorAt = now.Unix()
 			}
 		}

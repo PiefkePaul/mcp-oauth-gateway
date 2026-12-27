@@ -171,7 +171,7 @@ func TestPasskeyIsSetUpWithPasswordAndSignsIn(t *testing.T) {
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin" || !sfSessionWorks(manager, signedIn) {
 		t.Fatalf("the passkey must finish the login: %d %q %s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 	}
-	if manager.data.Sessions[signedIn.Value].SecondFactorAt == 0 {
+	if manager.data.Sessions[tokenKey(signedIn.Value)].SecondFactorAt == 0 {
 		t.Fatalf("the session must carry the second-factor mark")
 	}
 	stored := sfUser(t, manager, sfEmail).Passkeys[0]

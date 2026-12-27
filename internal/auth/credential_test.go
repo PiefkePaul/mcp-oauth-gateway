@@ -136,7 +136,7 @@ func TestRefreshTokenReuseWithinGracePeriod(t *testing.T) {
 
 	// Once the grace period is over the rotated token is dead.
 	login.manager.mu.Lock()
-	login.manager.data.RefreshTokens[tokens.RefreshToken].RotatedAt = time.Now().Add(-3 * time.Minute).Unix()
+	login.manager.data.RefreshTokens[tokenKey(tokens.RefreshToken)].RotatedAt = time.Now().Add(-3 * time.Minute).Unix()
 	login.manager.mu.Unlock()
 	if _, err := login.refresh(tokens.RefreshToken); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("expected invalid_grant after grace period, got %v", err)
