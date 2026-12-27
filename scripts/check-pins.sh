@@ -37,7 +37,7 @@ for file in $dockerfiles; do
     function pinned(image) {
       return image ~ /@sha256:[0-9a-f]+$/ && length(image) - index(image, "@sha256:") - 7 == 64
     }
-    /^[[:space:]]*#/ { next }
+    /^[ \t]*#/ { next }
     tolower($1) == "from" {
       i = 2
       while (i <= NF && $i ~ /^--/) i++
@@ -50,7 +50,7 @@ for file in $dockerfiles; do
     }
     {
       rest = $0
-      while (match(rest, /(^|[[:space:],])(--)?from=[^[:space:],]+/)) {
+      while (match(rest, /(^|[ \t,=])(--)?from=[^ \t,]+/)) {
         value = substr(rest, RSTART, RLENGTH)
         sub(/^.*from=/, "", value)
         gsub(/["\047]/, "", value)
