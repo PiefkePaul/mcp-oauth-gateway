@@ -19,6 +19,7 @@ import (
 	"github.com/PiefkePaul/mcp-oauth-gateway/internal/auth"
 	"github.com/PiefkePaul/mcp-oauth-gateway/internal/config"
 	"github.com/PiefkePaul/mcp-oauth-gateway/internal/secretsfile"
+	"github.com/PiefkePaul/mcp-oauth-gateway/internal/webui"
 )
 
 type Server struct {
@@ -391,6 +392,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(r.URL.Path, webui.FontsPath) {
+		webui.ServeFont(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server/") {
 		s.authManager.HandleAuthorizationServerMetadata(w, r)
 		return

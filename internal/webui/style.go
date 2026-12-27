@@ -379,13 +379,6 @@ const Style = `<style>
   }
 </style>`
 
-// GoogleFonts links the IBM Plex family used throughout the design system.
-// Production deployments that must not depend on an external CDN (air-gapped
-// or privacy-sensitive networks) can swap this constant for a self-hosted
-// @font-face block backed by files embedded via go:embed -- every template
-// only references the font by name, so no other change is required.
-const GoogleFonts = `<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">`
-
 // DynGroupScript wires up a <select> that toggles a set of sibling
 // "[data-dyn-group]" sections, showing only the ones whose data-dyn-group
 // value (a single value, or several separated by spaces when a field
