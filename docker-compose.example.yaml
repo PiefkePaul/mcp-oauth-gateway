@@ -48,6 +48,9 @@ services:
       # Zweiter Faktor (Authenticator-App): "off", "admins" oder "all". Erst
       # einrichten lassen, dann zur Pflicht machen.
       MCP_GATEWAY_REQUIRE_2FA: "off"
+      # Browser-Sitzungen: Admins 7 Tage, erneute Bestaetigung im Admin-Bereich nach 12 Stunden.
+      MCP_GATEWAY_ADMIN_SESSION_TTL: "168h"
+      MCP_GATEWAY_ADMIN_RECONFIRM_AFTER: "12h"
       # Reverse proxies whose X-Forwarded-For is trusted for login throttling.
       # Empty means loopback and private networks. Behind Cloudflare also set
       # MCP_GATEWAY_CLIENT_IP_HEADER to "CF-Connecting-IP".

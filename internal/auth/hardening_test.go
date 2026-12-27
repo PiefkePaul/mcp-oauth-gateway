@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+// testSessionCookie is the session cookie name over HTTPS, which is what
+// the tests use.
+const testSessionCookie = "__Host-" + sessionCookieName
+
 // sessionCookieFor signs email in and returns the browser session cookie.
 func sessionCookieFor(t *testing.T, manager *Manager, email string) *http.Cookie {
 	t.Helper()
@@ -24,7 +28,7 @@ func sessionCookieFor(t *testing.T, manager *Manager, email string) *http.Cookie
 		t.Fatalf("start session: %v", err)
 	}
 	for _, cookie := range rec.Result().Cookies() {
-		if cookie.Name == sessionCookieName {
+		if cookie.Name == testSessionCookie {
 			return cookie
 		}
 	}
@@ -187,7 +191,7 @@ func TestPasswordChangeEndsOtherSessions(t *testing.T) {
 	}
 
 	identityFor := func(cookie *http.Cookie) error {
-		req := httptest.NewRequest(http.MethodGet, "/account", nil)
+		req := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/account", nil)
 		req.AddCookie(cookie)
 		_, err := manager.CurrentIdentity(req)
 		return err

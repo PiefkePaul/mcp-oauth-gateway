@@ -149,7 +149,7 @@ func TestPasskeyIsSetUpWithPasswordAndSignsIn(t *testing.T) {
 	// From now on the password alone starts no session.
 	rec = sfPasswordStep(manager, sfEmail, "/admin")
 	pending := sfCookie(rec, pendingLoginCookieName)
-	if rec.Header().Get("Location") != "/account/login/2fa" || sfCookie(rec, sessionCookieName) != nil || pending == nil {
+	if rec.Header().Get("Location") != "/account/login/2fa" || sfCookie(rec, testSessionCookie) != nil || pending == nil {
 		t.Fatalf("the password must lead to the second step: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 	page := httptest.NewRecorder()
@@ -167,7 +167,7 @@ func TestPasskeyIsSetUpWithPasswordAndSignsIn(t *testing.T) {
 	}
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish",
 		url.Values{"passkey_response": {device.assert(t, begin.Body.String())}}, pending)
-	signedIn := sfCookie(rec, sessionCookieName)
+	signedIn := sfCookie(rec, testSessionCookie)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/admin" || !sfSessionWorks(manager, signedIn) {
 		t.Fatalf("the passkey must finish the login: %d %q %s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
 	}
@@ -189,7 +189,7 @@ func TestSessionWithoutSecondStepIsRefusedOnceAPasskeyExists(t *testing.T) {
 	if err := manager.startSession(rec, sfRequest(http.MethodGet, "/", nil), sfUser(t, manager, sfEmail).ID); err != nil {
 		t.Fatalf("session: %v", err)
 	}
-	if sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("a session that skipped the second step must not work for an account with a passkey")
 	}
 }
@@ -206,7 +206,7 @@ func TestPasskeyChallengeExpires(t *testing.T) {
 	manager.mu.Unlock()
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish",
 		url.Values{"passkey_response": {device.assert(t, begin.Body.String())}}, pending)
-	if sfCookie(rec, sessionCookieName) != nil {
+	if sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("an answer to an expired challenge must not sign in")
 	}
 
@@ -232,7 +232,7 @@ func TestPasskeyAnswerWorksOnce(t *testing.T) {
 	begin := pkCall(manager.HandlePasskeyLoginBegin, "/account/login/2fa/passkey/begin", nil, pending)
 	answer := device.assert(t, begin.Body.String())
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
-	if sfCookie(rec, sessionCookieName) == nil {
+	if sfCookie(rec, testSessionCookie) == nil {
 		t.Fatalf("first use must work: %d", rec.Code)
 	}
 
@@ -240,12 +240,12 @@ func TestPasskeyAnswerWorksOnce(t *testing.T) {
 	rec = sfPasswordStep(manager, sfEmail, "")
 	pending = sfCookie(rec, pendingLoginCookieName)
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
-	if sfCookie(rec, sessionCookieName) != nil {
+	if sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("an answer without a challenge must not sign in")
 	}
 	pkCall(manager.HandlePasskeyLoginBegin, "/account/login/2fa/passkey/begin", nil, pending)
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
-	if sfCookie(rec, sessionCookieName) != nil || !strings.Contains(rec.Body.String(), "nicht angenommen") {
+	if sfCookie(rec, testSessionCookie) != nil || !strings.Contains(rec.Body.String(), "nicht angenommen") {
 		t.Fatalf("an old answer must not fit a new challenge: %d", rec.Code)
 	}
 	// A failed answer uses the challenge up as well.
@@ -253,7 +253,7 @@ func TestPasskeyAnswerWorksOnce(t *testing.T) {
 	pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {"{}"}}, pending)
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish",
 		url.Values{"passkey_response": {device.assert(t, fresh.Body.String())}}, pending)
-	if sfCookie(rec, sessionCookieName) != nil {
+	if sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a challenge must be gone after one answer, right or wrong")
 	}
 }
@@ -284,13 +284,13 @@ func TestPasskeyAnswersFromElsewhereAreRefused(t *testing.T) {
 			manager.limiter = newAttemptLimiter()
 			bad := *device
 			change(&bad)
-			if rec := pkLogin(t, manager, &bad); sfCookie(rec, sessionCookieName) != nil {
+			if rec := pkLogin(t, manager, &bad); sfCookie(rec, testSessionCookie) != nil {
 				t.Fatalf("must not sign in")
 			}
 		})
 	}
 	manager.limiter = newAttemptLimiter()
-	if rec := pkLogin(t, manager, device); sfCookie(rec, sessionCookieName) == nil {
+	if rec := pkLogin(t, manager, device); sfCookie(rec, testSessionCookie) == nil {
 		t.Fatalf("the real passkey must still work: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -322,7 +322,7 @@ func TestPasskeyOfAnotherAccountDoesNotSignIn(t *testing.T) {
 	if err := manager.startSession(rec, sfRequest(http.MethodGet, "/", nil), memberID); err != nil {
 		t.Fatalf("session: %v", err)
 	}
-	memberSession := sfCookie(rec, sessionCookieName)
+	memberSession := sfCookie(rec, testSessionCookie)
 	memberDevice := pkNewDevice()
 	begin := pkCall(manager.HandleAccountPasskeyRegisterBegin, "/account/2fa/passkey/register/begin",
 		url.Values{"current_password": {sfPassword}}, memberSession)
@@ -332,7 +332,7 @@ func TestPasskeyOfAnotherAccountDoesNotSignIn(t *testing.T) {
 		t.Fatalf("member passkey missing")
 	}
 
-	if rec := pkLogin(t, manager, memberDevice); sfCookie(rec, sessionCookieName) != nil {
+	if rec := pkLogin(t, manager, memberDevice); sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a member's passkey must not finish the admin's login")
 	}
 
@@ -350,12 +350,12 @@ func TestPasskeyOfAnotherAccountDoesNotSignIn(t *testing.T) {
 func TestPasskeyCounterGoingBackwardsIsRefused(t *testing.T) {
 	manager, device, _ := pkAccount(t)
 	device.cred.Counter = 10
-	if rec := pkLogin(t, manager, device); sfCookie(rec, sessionCookieName) == nil {
+	if rec := pkLogin(t, manager, device); sfCookie(rec, testSessionCookie) == nil {
 		t.Fatalf("login with counter 11 must work")
 	}
 	clone := *device
 	clone.cred.Counter = 4
-	if rec := pkLogin(t, manager, &clone); sfCookie(rec, sessionCookieName) != nil {
+	if rec := pkLogin(t, manager, &clone); sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a counter that goes backwards points to a copied key and must not sign in")
 	}
 	if got := sfUser(t, manager, sfEmail).Passkeys[0].Credential.Authenticator.SignCount; got != 11 {
@@ -386,7 +386,7 @@ func TestPasskeyStepHonoursTheLoginThrottle(t *testing.T) {
 		manager.recordLoginFailure(sfEmail, "203.0.113.7")
 	}
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
-	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a throttled login must not finish, even with the right passkey: %d", rec.Code)
 	}
 	if again := pkCall(manager.HandlePasskeyLoginBegin, "/account/login/2fa/passkey/begin", nil, pending); again.Code != http.StatusTooManyRequests {
@@ -403,7 +403,7 @@ func TestRecoveryCodeSignsInWithoutThePasskey(t *testing.T) {
 	rec = sfPasswordStep(manager, sfEmail, "")
 	pending := sfCookie(rec, pendingLoginCookieName)
 	rec = pkCall(manager.HandleAccountLoginSecondFactor, "/account/login/2fa", url.Values{"code": {code}}, pending)
-	if !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("a recovery code must replace the passkey: %d %s", rec.Code, rec.Body.String())
 	}
 	if len(sfUser(t, manager, sfEmail).RecoveryCodeHashes) != recoveryCodeCount-1 {
@@ -413,7 +413,7 @@ func TestRecoveryCodeSignsInWithoutThePasskey(t *testing.T) {
 	rec = sfPasswordStep(manager, sfEmail, "")
 	pending = sfCookie(rec, pendingLoginCookieName)
 	rec = pkCall(manager.HandleAccountLoginSecondFactor, "/account/login/2fa", url.Values{"code": {"000000"}}, pending)
-	if sfCookie(rec, sessionCookieName) != nil {
+	if sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("digits must not sign in an account without an app")
 	}
 }
@@ -448,14 +448,14 @@ func TestRequiredFactorCanBeAPasskeySetUpAtLogin(t *testing.T) {
 	}
 	rec = pkCall(manager.HandlePasskeySetupFinish, "/account/login/2fa/setup/passkey/finish",
 		url.Values{"passkey_response": {device.attest(t, begin.Body.String())}}, pending)
-	session := sfCookie(rec, sessionCookieName)
+	session := sfCookie(rec, testSessionCookie)
 	if rec.Code != http.StatusOK || !sfSessionWorks(manager, session) || strings.Count(rec.Body.String(), `<div class="mono">`) != recoveryCodeCount {
 		t.Fatalf("the setup must end in a session and show recovery codes: %d", rec.Code)
 	}
 	if !strings.Contains(rec.Body.String(), `href="/admin"`) {
 		t.Fatalf("the login must go on to where it was headed")
 	}
-	if rec := pkLogin(t, manager, device); !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if rec := pkLogin(t, manager, device); !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("the passkey from the setup must sign in afterwards")
 	}
 
@@ -580,7 +580,7 @@ func TestAddingAPasskeyToAnAccountWithAFactorNeedsAFreshCheck(t *testing.T) {
 	if !sfSessionWorks(manager, other) {
 		t.Fatalf("sessions that passed the second step stay")
 	}
-	if rec := pkLogin(t, manager, device); !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if rec := pkLogin(t, manager, device); !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("app and passkey both sign in")
 	}
 }
@@ -663,7 +663,7 @@ func TestAdminResetRemovesPasskeys(t *testing.T) {
 		t.Fatalf("the reset must remove passkeys, codes and sessions")
 	}
 	rec := sfPasswordStep(manager, sfEmail, "")
-	if !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("after the reset the password alone signs in")
 	}
 	_ = device
@@ -675,7 +675,7 @@ func TestPasskeysSurviveAReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
-	if rec := pkLogin(t, reloaded, device); !sfSessionWorks(reloaded, sfCookie(rec, sessionCookieName)) {
+	if rec := pkLogin(t, reloaded, device); !sfSessionWorks(reloaded, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("the passkey must be in the store: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -799,7 +799,7 @@ func TestPasskeyStepHonoursTheBlockOnTheAccount(t *testing.T) {
 	manager.mu.Unlock()
 
 	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
-	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, sessionCookieName) != nil || rec.Header().Get("Retry-After") == "" {
+	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, testSessionCookie) != nil || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("a blocked account must not sign in, even with the right passkey: %d", rec.Code)
 	}
 }

@@ -32,6 +32,8 @@ const (
 	defaultRefreshReuseGrace   = 30 * time.Second
 	defaultAuthorizationTTL    = 10 * time.Minute
 	defaultSessionTTL          = 30 * 24 * time.Hour
+	defaultAdminSessionTTL     = 7 * 24 * time.Hour
+	defaultAdminReconfirmAfter = 12 * time.Hour
 	defaultAccountPortalTitle  = "MCP Gateway"
 	defaultAuthenticatedUserID = "X-MCP-Authenticated-User-ID"
 	defaultAuthenticatedEmail  = "X-MCP-Authenticated-Email"
@@ -82,6 +84,8 @@ type AuthConfig struct {
 	RefreshTokenReuseGrace time.Duration
 	AuthorizationCodeTTL   time.Duration
 	SessionTTL             time.Duration
+	AdminSessionTTL        time.Duration
+	AdminReconfirmAfter    time.Duration
 	AllowedRedirectOrigins []string
 	// AllowUnboundTokens lets OAuth tokens be valid on every route again
 	// instead of only on the MCP server they were issued for.
@@ -431,6 +435,8 @@ func Load() (*Config, error) {
 			RefreshTokenReuseGrace:     getDurationEnv("MCP_GATEWAY_REFRESH_TOKEN_REUSE_GRACE", defaultRefreshReuseGrace),
 			AuthorizationCodeTTL:       getDurationEnv("MCP_GATEWAY_AUTHORIZATION_CODE_TTL", defaultAuthorizationTTL),
 			SessionTTL:                 getDurationEnv("MCP_GATEWAY_SESSION_TTL", defaultSessionTTL),
+			AdminSessionTTL:            getDurationEnv("MCP_GATEWAY_ADMIN_SESSION_TTL", defaultAdminSessionTTL),
+			AdminReconfirmAfter:        getAdminReconfirmAfter(),
 			AllowedRedirectOrigins:     parseCSVEnv("MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS"),
 			AllowUnboundTokens:         getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_TOKENS", false),
 			AllowUnboundPersonalTokens: getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS", true),
@@ -1378,6 +1384,16 @@ func getDurationEnv(key string, fallback time.Duration) time.Duration {
 	}
 
 	return parsed
+}
+
+// getAdminReconfirmAfter reads MCP_GATEWAY_ADMIN_RECONFIRM_AFTER. "off"
+// or "0" turns the renewed second-factor check of the admin area off.
+func getAdminReconfirmAfter() time.Duration {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MCP_GATEWAY_ADMIN_RECONFIRM_AFTER"))) {
+	case "off", "0":
+		return 0
+	}
+	return getDurationEnv("MCP_GATEWAY_ADMIN_RECONFIRM_AFTER", defaultAdminReconfirmAfter)
 }
 
 func getBoolEnv(key string, fallback bool) bool {

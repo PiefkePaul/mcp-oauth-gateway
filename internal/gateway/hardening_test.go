@@ -109,7 +109,7 @@ func TestForwardHeaderCredentialsAreMigratedAtStartup(t *testing.T) {
 
 	// The admin export does not contain it either.
 	cookies := adminTestSession(t, server)
-	req := httptest.NewRequest(http.MethodGet, "/admin/routes/export", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/admin/routes/export", nil)
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
@@ -152,7 +152,7 @@ func TestPublicCatalogHidesUpstreamAddresses(t *testing.T) {
 		}
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/?format=json", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://mcp.example.com/?format=json", nil)
 	for _, cookie := range adminTestSession(t, server) {
 		req.AddCookie(cookie)
 	}

@@ -79,6 +79,7 @@ Wichtig:
 - `MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS` (Standard `true`, als Uebergang)
 - `MCP_GATEWAY_LAZY_CLIENT_REGISTRATION` (`off`, `allowlist` oder `open`, Standard `allowlist`)
 - `MCP_GATEWAY_REQUIRE_2FA` (`off`, `admins` oder `all`, Standard `off`; siehe "Zweiter Faktor")
+- `MCP_GATEWAY_SESSION_TTL` (Dauer einer Browser-Sitzung, Standard `720h`), `MCP_GATEWAY_ADMIN_SESSION_TTL` (Dauer fuer Admins, Standard `168h`) und `MCP_GATEWAY_ADMIN_RECONFIRM_AFTER` (Standard `12h`, `off` schaltet ab; siehe "Browser-Sitzungen")
 - `MCP_GATEWAY_ACCESS_LOG` (Query-Werte werden bis auf wenige unkritische Parameter als `REDACTED` geloggt)
 - `MCP_GATEWAY_DOCKER_MANAGEMENT_ENABLED`
 - `MCP_GATEWAY_DOCKER_HOST`
@@ -126,6 +127,14 @@ Ein OAuth-Token gilt nur fuer den einen MCP-Server, fuer den es ausgestellt wurd
 Persoenliche Bearer-Tokens aus dem Konto-Portal gelten nur auf den Routen, die beim Erstellen angekreuzt wurden (mindestens eine, eine Option "alle" gibt es nicht). Tokens aus der Zeit davor haben keine Routenliste und gelten weiter auf allen Routen des Nutzers, solange `MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS=true` ist; die Kontoseite markiert sie als "alle Routen (alter Token)". Empfohlener Ablauf: alte Tokens durch neue mit Routenauswahl ersetzen, dann den Schalter auf `false` setzen. Danach werden Tokens ohne Routenliste abgelehnt.
 
 Ein Passwortwechsel und ein Passwort-Reset durch einen Admin beenden alle Browser-Sitzungen und alle OAuth-Logins des Nutzers. Persoenliche Bearer-Tokens werden mit widerrufen, wenn das vorbelegte Ankreuzfeld gesetzt bleibt.
+
+### Browser-Sitzungen
+
+Eine Browser-Sitzung gilt `MCP_GATEWAY_SESSION_TTL` lang (Standard 30 Tage), die eines Admins hoechstens `MCP_GATEWAY_ADMIN_SESSION_TTL` (Standard 7 Tage; ein groesserer Wert als die allgemeine Dauer wirkt nicht). Die kuerzere Dauer gilt auch fuer ein Konto, das erst nach der Anmeldung Admin wurde. Die Dauer zaehlt ab der Anmeldung und verlaengert sich nicht durch Nutzung.
+
+Der Admin-Bereich (`/admin`) verlangt bei Konten mit zweitem Faktor zusaetzlich eine Bestaetigung, die hoechstens `MCP_GATEWAY_ADMIN_RECONFIRM_AFTER` alt ist (Standard 12 Stunden, `off` schaltet das ab). Ist sie aelter, fuehrt der Admin-Bereich auf `/account/confirm`; dort genuegt ein Code aus der App, ein Wiederherstellungscode oder der Passkey, danach geht es zur aufgerufenen Seite zurueck. Ein Formular, das in diesem Moment abgeschickt wurde, wird nicht ausgefuehrt und muss nach der Bestaetigung wiederholt werden. Admin-Konten ohne zweiten Faktor werden nicht gefragt; wer das ausschliessen will, setzt `MCP_GATEWAY_REQUIRE_2FA=admins`.
+
+Ueber HTTPS heisst das Sitzungs-Cookie `__Host-mcp_gateway_session`. Der Browser nimmt ein solches Cookie nur von genau diesem Host an, eine Nachbar-Subdomain kann also keines unterschieben. Bei direktem Zugriff ohne HTTPS (z. B. `http://nas:40013` im LAN) heisst es weiter `mcp_gateway_session`. Sitzungen aus der Zeit vor dem Praefix gelten ueber HTTPS nicht mehr: Nach dem Update melden sich alle einmal neu an.
 
 ### Zweiter Faktor (Authenticator-App)
 
