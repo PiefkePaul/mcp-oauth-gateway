@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -74,17 +75,8 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.entries) >= attemptLimiterMaxEntries {
-		for candidate, entry := range l.entries {
-			if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > window {
-				delete(l.entries, candidate)
-			}
-		}
-		if len(l.entries) >= attemptLimiterMaxEntries {
-			// Under a flood of distinct keys, forget everything rather than
-			// grow without bound.
-			l.entries = make(map[string]*attemptEntry)
-		}
+	if l.entries[key] == nil && len(l.entries) >= attemptLimiterMaxEntries {
+		l.makeRoom(now, window)
 	}
 
 	entry := l.entries[key]
@@ -100,6 +92,50 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 		return true
 	}
 	return false
+}
+
+// makeRoom runs when the table is full and a new key arrives. It first drops
+// what has expired. If that is not enough it drops a tenth of the table,
+// weakest entries first: keys that are not blocked, with the fewest events,
+// oldest first. A flood of made-up keys therefore pushes out its own entries
+// and not the counter or the block of an account under attack. Blocked keys
+// go last, the ones that end soonest first, and only if everything else is
+// gone.
+func (l *attemptLimiter) makeRoom(now time.Time, window time.Duration) {
+	for candidate, entry := range l.entries {
+		if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > window {
+			delete(l.entries, candidate)
+		}
+	}
+	remove := len(l.entries) - attemptLimiterMaxEntries + attemptLimiterMaxEntries/10
+	if remove <= 0 {
+		return
+	}
+	type candidate struct {
+		key   string
+		entry *attemptEntry
+	}
+	candidates := make([]candidate, 0, len(l.entries))
+	for key, entry := range l.entries {
+		candidates = append(candidates, candidate{key, entry})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i].entry, candidates[j].entry
+		aBlocked, bBlocked := a.blockedUntil.After(now), b.blockedUntil.After(now)
+		if aBlocked != bBlocked {
+			return !aBlocked
+		}
+		if aBlocked {
+			return a.blockedUntil.Before(b.blockedUntil)
+		}
+		if a.count != b.count {
+			return a.count < b.count
+		}
+		return a.windowStart.Before(b.windowStart)
+	})
+	for _, c := range candidates[:remove] {
+		delete(l.entries, c.key)
+	}
 }
 
 func (l *attemptLimiter) reset(key string) {
