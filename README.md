@@ -270,6 +270,23 @@ docker compose up -d --no-deps mcp-oauth-gateway
 - Mit Docker-Management braucht der Nutzer die Gruppe des Sockets (`group_add`). Das entspricht weiterhin Root-Rechten auf dem Host.
 - Port 8080 liegt ueber 1024, es wird keine Capability gebraucht.
 
+### Festgelegte Actions und Basis-Images
+
+Die Workflows nennen jede Action mit dem vollen Commit-SHA und der Version als Kommentar (`uses: actions/checkout@<40 Hex> # v7.0.1`). Das `Dockerfile` nennt beide Basis-Images mit Digest (`golang:1.27-trixie@sha256:...`, `debian:trixie-slim@sha256:...`). Ein Tag kann jederzeit auf anderen Code zeigen, ein SHA oder Digest nicht. `scripts/check-pins.sh` laeuft im Workflow `Test` und lehnt jeden Eintrag ohne SHA oder Digest ab.
+
+Folge: Updates kommen nicht mehr von selbst, auch keine Sicherheitsupdates von Debian oder Go. Der woechentliche Abhaengigkeits-Check vergleicht deshalb SHA und Digests mit dem aktuellen Stand und meldet Abweichungen. Aktualisieren von Hand:
+
+```sh
+# Action: Commit des Tags nachschlagen, SHA und Versionskommentar ersetzen
+git ls-remote --tags https://github.com/actions/checkout 'refs/tags/v7*'
+
+# Basis-Image: aktuellen Digest des Tags lesen und im Dockerfile ersetzen
+docker buildx imagetools inspect golang:1.27-trixie | grep Digest
+docker buildx imagetools inspect debian:trixie-slim | grep Digest
+```
+
+Der Digest von `golang` legt auch die Go-Patchversion des Builds fest. Steigt die Version in `go.mod`, muss der Digest im selben Zug mit.
+
 ## Managed Deployments
 
 Der Gateway kann HTTP-basierte MCP-Container direkt aus dem Admin-Dashboard erstellen. Diese Docker-Funktion ist standardmaessig deaktiviert, weil der Docker-Socket sehr maechtig ist.
