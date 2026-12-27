@@ -1493,6 +1493,13 @@ func (m *Manager) deleteClientRegistration(clientID, authorizationHeader string)
 		return ErrInvalidToken
 	}
 
+	m.deleteClientLocked(clientID)
+	return m.saveAndNotifyLocked()
+}
+
+// deleteClientLocked removes a client together with every code and token
+// issued to it.
+func (m *Manager) deleteClientLocked(clientID string) {
 	delete(m.data.Clients, clientID)
 	for code, record := range m.data.AuthCodes {
 		if record.ClientID == clientID {
@@ -1509,7 +1516,6 @@ func (m *Manager) deleteClientRegistration(clientID, authorizationHeader string)
 			delete(m.data.RefreshTokens, token)
 		}
 	}
-	return m.saveAndNotifyLocked()
 }
 
 func supportedTokenEndpointAuthMethod(method string) bool {
@@ -1772,6 +1778,9 @@ func (m *Manager) parseAuthorizeRequest(persistLazyClient, requireResource bool,
 	if err != nil {
 		return nil, nil, err
 	}
+	if !m.clientRedirectURIsAllowed(client) {
+		return nil, nil, ErrInvalidClient
+	}
 	if !slices.Contains(client.GrantTypes, "authorization_code") || !slices.Contains(client.ResponseTypes, "code") {
 		return nil, nil, fmt.Errorf("client is not registered for authorization_code")
 	}
@@ -1937,6 +1946,9 @@ func (m *Manager) exchangeAuthorizationCode(clientID, clientSecret, clientAuthMe
 	if !clientSecretValid(client, clientSecret, clientAuthMethod) {
 		return nil, ErrInvalidClient
 	}
+	if !m.clientRedirectURIsAllowed(client) {
+		return nil, ErrInvalidClient
+	}
 	if !slices.Contains(client.GrantTypes, "authorization_code") {
 		return nil, ErrInvalidGrant
 	}
@@ -2030,6 +2042,9 @@ func (m *Manager) refreshToken(clientID, clientSecret, clientAuthMethod, refresh
 		return nil, ErrInvalidClient
 	}
 	if !clientSecretValid(client, clientSecret, clientAuthMethod) {
+		return nil, ErrInvalidClient
+	}
+	if !m.clientRedirectURIsAllowed(client) {
 		return nil, ErrInvalidClient
 	}
 	if !slices.Contains(client.GrantTypes, "refresh_token") {
@@ -2573,6 +2588,27 @@ func (m *Manager) validateRedirectURI(raw string) error {
 		return nil
 	}
 	return fmt.Errorf("redirect_uri must use https or localhost http")
+}
+
+// clientRedirectURIsAllowed reports whether every redirect URI a stored
+// client registered still meets the redirect rules. The rules are checked at
+// registration, but they depend on configuration that can change later: when
+// the operator removes an origin from MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS, a
+// client that registered a plain-HTTP redirect under it must stop working
+// too. Such a client is answered like an unknown one (invalid_client) at
+// /authorize and /token, which makes clients such as Open WebUI register
+// again with their current redirect URI. It only reads the configuration, so
+// it may be called with or without the store lock.
+func (m *Manager) clientRedirectURIsAllowed(client *clientRecord) bool {
+	if client == nil {
+		return false
+	}
+	for _, redirectURI := range client.RedirectURIs {
+		if err := m.validateRedirectURI(redirectURI); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) redirectOriginAllowed(parsed *url.URL) bool {

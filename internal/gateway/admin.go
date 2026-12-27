@@ -46,6 +46,7 @@ type dashboardData struct {
 	Deployments         []dashboardDeploymentView
 	Users               []dashboardUserView
 	Groups              []dashboardGroupView
+	Clients             []dashboardClientView
 	SelectedUser        *dashboardUserDetailView
 	SelectedRoute       routeFormData
 	SelectedHealth      healthView
@@ -136,6 +137,17 @@ type dashboardGroupView struct {
 	MemberCount int
 	CreatedAt   string
 	UpdatedAt   string
+}
+
+// dashboardClientView is one registered OAuth client in the admin area.
+type dashboardClientView struct {
+	ID              string
+	Name            string
+	RedirectURIs    []string
+	CreatedAt       string
+	UserCount       int
+	TokenCount      int
+	RedirectAllowed bool
 }
 
 type deploymentFormData struct {
@@ -1016,6 +1028,39 @@ func (s *Server) handleAdminGroupDelete(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, adminRedirectURLWithTab("users", "", "Group deleted successfully", ""), http.StatusFound)
 }
 
+// handleAdminClientDelete removes a registered OAuth client and ends every
+// login made through it.
+func (s *Server) handleAdminClientDelete(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	if !s.authManager.ValidateCSRF(r) {
+		http.Error(w, "invalid CSRF token", http.StatusBadRequest)
+		return
+	}
+	if r.FormValue("confirm_client_delete") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Bitte bestaetige das Loeschen des Clients.", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.authManager.DeleteOAuthClient(r.FormValue("client_id")); err != nil {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	http.Redirect(w, r, adminRedirectURLWithTab("users", "", "Client geloescht", ""), http.StatusFound)
+}
+
 func (s *Server) handleAdminRoutesExport(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -1504,6 +1549,20 @@ func (s *Server) renderAdminDashboard(w http.ResponseWriter, r *http.Request, id
 		})
 	}
 
+	clients := s.authManager.ListOAuthClients()
+	clientViews := make([]dashboardClientView, 0, len(clients))
+	for _, client := range clients {
+		clientViews = append(clientViews, dashboardClientView{
+			ID:              client.ID,
+			Name:            defaultIfEmpty(client.Name, "Unbenannter Client"),
+			RedirectURIs:    client.RedirectURIs,
+			CreatedAt:       client.CreatedAt.Format("2006-01-02 15:04"),
+			UserCount:       client.UserCount,
+			TokenCount:      client.TokenCount,
+			RedirectAllowed: client.RedirectAllowed,
+		})
+	}
+
 	routeViews := make([]dashboardRouteView, 0, len(routes))
 	for _, route := range routes {
 		globalBearer, userBearers := s.authManager.RouteUpstreamBearerConfigured(route.ID)
@@ -1569,6 +1628,7 @@ func (s *Server) renderAdminDashboard(w http.ResponseWriter, r *http.Request, id
 		Deployments:         deploymentViews,
 		Users:               userViews,
 		Groups:              groupViews,
+		Clients:             clientViews,
 		SelectedUser:        selectedUser,
 		SelectedRoute:       selected,
 		SelectedHealth:      s.healthViewFor(selected.OriginalID, true),
@@ -2326,7 +2386,7 @@ func adminActiveTab(r *http.Request) string {
 	if strings.HasPrefix(r.URL.Path, "/admin/artifacts") || strings.HasPrefix(r.URL.Path, "/admin/stdio") {
 		return "build"
 	}
-	if strings.HasPrefix(r.URL.Path, "/admin/users") || strings.HasPrefix(r.URL.Path, "/admin/groups") {
+	if strings.HasPrefix(r.URL.Path, "/admin/users") || strings.HasPrefix(r.URL.Path, "/admin/groups") || strings.HasPrefix(r.URL.Path, "/admin/clients") {
 		return "users"
 	}
 	tab := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tab")))
@@ -3712,6 +3772,39 @@ const adminDashboardTemplate = `
                 </div>
               {{else}}
                 <p class="hint">Noch keine Gruppen angelegt.</p>
+              {{end}}
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>OAuth-Clients</h3></div>
+          <div class="panel-body stack">
+            <p class="hint">Programme, die sich am Gateway registriert haben. Ein Client mit dem Hinweis &bdquo;abgelehnt&ldquo; hat eine Weiterleitungsadresse, die die aktuellen Regeln nicht mehr erf&uuml;llt (zum Beispiel http statt https). Er bekommt keine Anmeldung und keine neuen Tokens mehr.</p>
+            <div class="stack-sm">
+              {{range .Clients}}
+                <div class="table-card" style="padding:.8rem 1rem; display:flex; align-items:flex-start; justify-content:space-between; gap:.8rem;">
+                  <div style="min-width:0;">
+                    <div class="row-title">{{.Name}} {{if not .RedirectAllowed}}<span class="pill pill-warning">abgelehnt</span>{{end}}</div>
+                    <div class="row-sub mono" style="overflow-wrap:anywhere;">{{.ID}}</div>
+                    {{range .RedirectURIs}}<div class="row-sub mono" style="overflow-wrap:anywhere;">{{.}}</div>{{end}}
+                    <div class="row-sub">Registriert {{.CreatedAt}} &middot; {{.UserCount}} Nutzer &middot; {{.TokenCount}} Tokens</div>
+                  </div>
+                  <form method="post" action="/admin/clients/delete">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                    <input type="hidden" name="client_id" value="{{.ID}}">
+<details class="confirm">
+  <summary class="btn btn-sm btn-danger"><span class="confirm-ask">L&ouml;schen</span><span class="confirm-cancel">Abbrechen</span></summary>
+  <div class="confirm-box">
+    <p>Client <strong>{{.Name}}</strong> wirklich l&ouml;schen? Alle Anmeldungen &uuml;ber diesen Client ({{.UserCount}} Nutzer, {{.TokenCount}} Tokens) enden sofort. Der Client muss sich danach neu registrieren.</p>
+    <label class="checkbox-row"><input type="checkbox" name="confirm_client_delete" value="1" required><span>Ja, Client und seine Anmeldungen l&ouml;schen</span></label>
+    <button type="submit" class="btn btn-sm btn-danger">Client l&ouml;schen</button>
+  </div>
+</details>
+                  </form>
+                </div>
+              {{else}}
+                <p class="hint">Noch keine Clients registriert.</p>
               {{end}}
             </div>
           </div>

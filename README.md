@@ -26,7 +26,8 @@ Wichtig:
 - `https://mcp.example.com/.well-known/oauth-protected-resource/<route>/mcp`
 - Zusaetzlich antwortet `https://mcp.example.com/.well-known/oauth-protected-resource` als Gateway-weite Fallback-Metadata fuer Clients wie Open WebUI, die Root-Discovery nutzen.
 - Open WebUI muss den Gateway aus seinem eigenen Container erreichen koennen. Wenn Open WebUI in Docker laeuft, ist `localhost` meistens der Open-WebUI-Container selbst; nutze dann die NAS-IP, die oeffentliche HTTPS-Domain oder ein gemeinsames Docker-Netz.
-- Fuer OAuth-Redirects sollte Open WebUI `WEBUI_URL` auf seine oeffentliche HTTPS-URL gesetzt haben. Falls du in einem privaten LAN bewusst eine HTTP-Redirect-URI nutzen musst, erlaube deren Origin explizit mit `MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS`, z.B. `http://openwebui.internal:8080`.
+- Fuer OAuth-Redirects sollte Open WebUI `WEBUI_URL` auf seine oeffentliche HTTPS-URL gesetzt haben. Falls du in einem privaten LAN bewusst eine HTTP-Redirect-URI nutzen musst, erlaube deren Origin explizit mit `MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS`, z.B. `http://openwebui.internal:8080`. Die Redirect-Regeln gelten nicht nur bei der Registrierung: Nimmst du eine Origin spaeter wieder aus der Liste, lehnt das Gateway jeden gespeicherten Client mit einer HTTP-Redirect-URI unter dieser Origin an `/authorize` und `/token` mit `invalid_client` ab. Der Client muss sich dann mit seiner aktuellen (HTTPS-)Adresse neu registrieren, in Open WebUI ueber "Register Client" in der Verbindung.
+- Registrierte OAuth-Clients stehen im Admin-Bereich unter "Benutzer" im Abschnitt "OAuth-Clients", mit Redirect-URIs, Zahl der Nutzer und Tokens. Abgelehnte Clients sind markiert. Loeschen beendet alle Anmeldungen ueber diesen Client.
 
 ## Features
 
