@@ -564,7 +564,7 @@ func (m *Manager) SetUserPassword(userID, password string, revokePersonalTokens 
 		return fmt.Errorf("password must be at least 10 characters long")
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), passwordHashCost())
 	if err != nil {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
@@ -794,7 +794,7 @@ func (m *Manager) createUser(email, password string, isAdmin bool, enforceAllowl
 		return nil, fmt.Errorf("this email address is not allowed to register on this gateway")
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), passwordHashCost())
 	if err != nil {
 		return nil, fmt.Errorf("failed to hash password: %w", err)
 	}
