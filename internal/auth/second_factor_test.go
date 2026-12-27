@@ -745,3 +745,46 @@ func TestNewBootstrapAdminIsTheWayAroundALostFactor(t *testing.T) {
 		t.Fatalf("the locked-out account must be free of its factor")
 	}
 }
+
+// A login that passed the password step with the old password must not be
+// finished after the password was replaced, neither by setting up a factor
+// nor with a code.
+func TestPasswordResetEndsLoginsWaitingForTheSecondStep(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	manager.cfg.RequireSecondFactor = SecondFactorAdmins
+	userID := sfUser(t, manager, sfEmail).ID
+
+	pending := sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
+	rec := httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactorSetup(rec, sfRequest(http.MethodGet, "/account/login/2fa/setup", nil, pending))
+	secret := sfSecretFromPage(t, rec.Body.String())
+
+	if err := manager.SetUserPassword(userID, "a-brand-new-password", true); err != nil {
+		t.Fatalf("reset password: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactorSetup(rec, sfRequest(http.MethodPost, "/account/login/2fa/setup", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
+	if sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 || sfUser(t, manager, sfEmail).TOTPSecret != "" {
+		t.Fatalf("a setup started with the old password must not finish after the reset: %d", rec.Code)
+	}
+
+	// The same for an account that already has a factor, with the user's
+	// own password change.
+	manager.cfg.RequireSecondFactor = SecondFactorOff
+	secret, _ = sfEnable(t, manager, sfEmail)
+	form := url.Values{"email": {sfEmail}, "password": {"a-brand-new-password"}}
+	step := httptest.NewRecorder()
+	manager.HandleAccountLogin(step, sfRequest(http.MethodPost, "/account/login", form))
+	pending = sfCookie(step, pendingLoginCookieName)
+	if pending == nil {
+		t.Fatalf("expected a pending login: %d", step.Code)
+	}
+	if err := manager.changeUserPassword(userID, "a-brand-new-password", "yet-another-password", "", true); err != nil {
+		t.Fatalf("change password: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
+	if sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+		t.Fatalf("a login waiting for its code must end with the password change: %d", rec.Code)
+	}
+}

@@ -2487,12 +2487,22 @@ func (m *Manager) revokeUserCredentialsLocked(userID string, personalTokens bool
 	}
 }
 
+// deleteUserSessionsLocked ends the user's browser sessions except
+// keepSession. Logins that are between the password and the second step,
+// and a factor setup that is not confirmed yet, end with them: they were
+// started with credentials that the caller is just replacing or revoking.
 func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
 	for token, session := range m.data.Sessions {
 		if session.UserID == userID && token != keepSession {
 			delete(m.data.Sessions, token)
 		}
 	}
+	for token, pending := range m.pendingLogins {
+		if pending.UserID == userID {
+			delete(m.pendingLogins, token)
+		}
+	}
+	delete(m.enrollments, userID)
 }
 
 func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
