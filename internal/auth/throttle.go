@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +39,11 @@ type attemptEntry struct {
 	count        int
 	windowStart  time.Time
 	blockedUntil time.Time
+	// limit and window are the ones the key was last counted with. Keys of
+	// different kinds share the table, so making room judges every entry by
+	// its own values and not by those of the key that needs the room.
+	limit  int
+	window time.Duration
 }
 
 // attemptLimiter counts events per key in fixed windows and blocks a key for
@@ -74,17 +80,8 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.entries) >= attemptLimiterMaxEntries {
-		for candidate, entry := range l.entries {
-			if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > window {
-				delete(l.entries, candidate)
-			}
-		}
-		if len(l.entries) >= attemptLimiterMaxEntries {
-			// Under a flood of distinct keys, forget everything rather than
-			// grow without bound.
-			l.entries = make(map[string]*attemptEntry)
-		}
+	if l.entries[key] == nil && len(l.entries) >= attemptLimiterMaxEntries {
+		l.makeRoom(now)
 	}
 
 	entry := l.entries[key]
@@ -92,6 +89,7 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 		entry = &attemptEntry{windowStart: now}
 		l.entries[key] = entry
 	}
+	entry.limit, entry.window = limit, window
 	entry.count++
 	if entry.count >= limit {
 		entry.blockedUntil = now.Add(block)
@@ -100,6 +98,52 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 		return true
 	}
 	return false
+}
+
+// makeRoom runs when the table is full and a new key arrives. It first drops
+// what has expired, each entry by its own window. If that frees nothing it
+// drops a tenth of the table, weakest entries first: keys that are not
+// blocked, the ones furthest from their own limit first, oldest first. A
+// flood of made-up keys therefore pushes out its own entries and not the
+// counter or the block of an account under attack. Blocked keys go last, the
+// ones that end soonest first, and only if everything else is gone.
+func (l *attemptLimiter) makeRoom(now time.Time) {
+	for candidate, entry := range l.entries {
+		if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > entry.window {
+			delete(l.entries, candidate)
+		}
+	}
+	// Expired entries made room: nothing that still counts has to go.
+	if len(l.entries) < attemptLimiterMaxEntries {
+		return
+	}
+	remove := attemptLimiterMaxEntries / 10
+	type candidate struct {
+		key   string
+		entry *attemptEntry
+	}
+	candidates := make([]candidate, 0, len(l.entries))
+	for key, entry := range l.entries {
+		candidates = append(candidates, candidate{key, entry})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i].entry, candidates[j].entry
+		aBlocked, bBlocked := a.blockedUntil.After(now), b.blockedUntil.After(now)
+		if aBlocked != bBlocked {
+			return !aBlocked
+		}
+		if aBlocked {
+			return a.blockedUntil.Before(b.blockedUntil)
+		}
+		// count/limit compared without division: 4 of 5 outranks 20 of 50.
+		if aShare, bShare := a.count*b.limit, b.count*a.limit; aShare != bShare {
+			return aShare < bShare
+		}
+		return a.windowStart.Before(b.windowStart)
+	})
+	for _, c := range candidates[:remove] {
+		delete(l.entries, c.key)
+	}
 }
 
 func (l *attemptLimiter) reset(key string) {
