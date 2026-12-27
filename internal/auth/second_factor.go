@@ -80,7 +80,10 @@ type pendingLogin struct {
 
 // pendingEnrollment is a second factor a signed-in user is setting up and
 // has not confirmed with a code yet.
+// It belongs to the session that started it: another session of the same
+// account neither sees the secret nor can confirm it.
 type pendingEnrollment struct {
+	UserID    string
 	Secret    string
 	ExpiresAt time.Time
 }
@@ -243,7 +246,24 @@ func (m *Manager) clearSecondFactorLocked(user *userRecord, now time.Time) {
 	user.TOTPLastStep = 0
 	user.RecoveryCodeHashes = nil
 	user.UpdatedAt = now.Unix()
-	delete(m.enrollments, user.ID)
+	m.deleteUserEnrollmentsLocked(user.ID)
+}
+
+func (m *Manager) deleteUserEnrollmentsLocked(userID string) {
+	for key, enrollment := range m.enrollments {
+		if enrollment.UserID == userID {
+			delete(m.enrollments, key)
+		}
+	}
+}
+
+// enrollmentKey names the session a factor setup belongs to.
+func enrollmentKey(r *http.Request) string {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
 }
 
 // ResetUserSecondFactor removes a user's second factor and recovery codes
@@ -273,9 +293,9 @@ func (m *Manager) cleanupPendingLocked(now time.Time) {
 			delete(m.pendingLogins, token)
 		}
 	}
-	for userID, enrollment := range m.enrollments {
+	for key, enrollment := range m.enrollments {
 		if !enrollment.ExpiresAt.After(now) {
-			delete(m.enrollments, userID)
+			delete(m.enrollments, key)
 		}
 	}
 }
@@ -768,13 +788,14 @@ func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 	now := time.Now()
 	m.mu.Lock()
 	m.cleanupPendingLocked(now)
-	enrollment, ok := m.enrollments[identity.UserID]
-	if !ok {
-		enrollment = &pendingEnrollment{Secret: newTOTPSecret(), ExpiresAt: now.Add(enrollmentTTL)}
+	key := enrollmentKey(r)
+	enrollment, ok := m.enrollments[key]
+	if !ok || enrollment.UserID != identity.UserID {
+		enrollment = &pendingEnrollment{UserID: identity.UserID, Secret: newTOTPSecret(), ExpiresAt: now.Add(enrollmentTTL)}
 		if m.enrollments == nil {
 			m.enrollments = make(map[string]*pendingEnrollment)
 		}
-		m.enrollments[identity.UserID] = enrollment
+		m.enrollments[key] = enrollment
 	}
 	secret := enrollment.Secret
 	m.mu.Unlock()
@@ -817,8 +838,8 @@ func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *htt
 	m.mu.Lock()
 	m.cleanupPendingLocked(now)
 	user, userOK := m.data.Users[identity.UserID]
-	enrollment, enrolling := m.enrollments[identity.UserID]
-	if !userOK || user.TOTPSecret != "" || !enrolling {
+	enrollment, enrolling := m.enrollments[enrollmentKey(r)]
+	if !userOK || user.TOTPSecret != "" || !enrolling || enrollment.UserID != identity.UserID {
 		m.mu.Unlock()
 		http.Redirect(w, r, "/account/2fa", http.StatusFound)
 		return
@@ -830,7 +851,7 @@ func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *htt
 		return
 	}
 	codes := m.enableSecondFactorLocked(user, enrollment.Secret, step, now)
-	delete(m.enrollments, identity.UserID)
+	m.deleteUserEnrollmentsLocked(identity.UserID)
 	keepSession := ""
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		keepSession = cookie.Value

@@ -788,3 +788,34 @@ func TestPasswordResetEndsLoginsWaitingForTheSecondStep(t *testing.T) {
 		t.Fatalf("a login waiting for its code must end with the password change: %d", rec.Code)
 	}
 }
+
+// A second session of the same account must not learn the secret another
+// session is setting up, and cannot confirm it either.
+func TestFactorSetupBelongsToOneSession(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	mine := sessionCookieFor(t, manager, sfEmail)
+	other := sessionCookieFor(t, manager, sfEmail)
+
+	rec := httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(rec, sfRequest(http.MethodGet, "/account/2fa", nil, mine))
+	secret := sfSecretFromPage(t, rec.Body.String())
+	rec = httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(rec, sfRequest(http.MethodGet, "/account/2fa", nil, other))
+	otherSecret := sfSecretFromPage(t, rec.Body.String())
+	if otherSecret == secret {
+		t.Fatalf("another session must not see the secret being set up")
+	}
+
+	rec = httptest.NewRecorder()
+	manager.HandleAccountSecondFactorConfirm(rec, sfRequest(http.MethodPost, "/account/2fa/confirm", url.Values{"code": {sfCode(t, secret, 0)}, "current_password": {sfPassword}}, mine))
+	manager.mu.Lock()
+	stored := sfUser(t, manager, sfEmail).TOTPSecret
+	left := len(manager.enrollments)
+	manager.mu.Unlock()
+	if stored != secret {
+		t.Fatalf("the factor must be the one this session set up")
+	}
+	if left != 0 {
+		t.Fatalf("the other session's setup must be dropped, %d left", left)
+	}
+}

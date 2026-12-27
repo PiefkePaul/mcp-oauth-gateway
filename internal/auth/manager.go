@@ -2502,7 +2502,7 @@ func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
 			delete(m.pendingLogins, token)
 		}
 	}
-	delete(m.enrollments, userID)
+	m.deleteUserEnrollmentsLocked(userID)
 }
 
 func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
