@@ -999,7 +999,8 @@ type OAuthClient struct {
 	Name         string
 	RedirectURIs []string
 	CreatedAt    time.Time
-	// UserCount and TokenCount cover the logins that are still alive.
+	// UserCount and TokenCount cover the logins that are still alive:
+	// unexpired access tokens and refresh tokens that were not exchanged yet.
 	UserCount  int
 	TokenCount int
 	// RedirectAllowed is false when a redirect URI no longer meets the
@@ -1024,11 +1025,18 @@ func (m *Manager) ListOAuthClients() []OAuthClient {
 		}
 		users[clientID][userID] = struct{}{}
 	}
+	// Expired tokens and refresh tokens that were already exchanged are kept
+	// for a while (reuse detection) but are no live login.
+	nowUnix := now.Unix()
 	for _, record := range m.data.AccessTokens {
-		count(record.ClientID, record.UserID)
+		if record.ExpiresAt > nowUnix {
+			count(record.ClientID, record.UserID)
+		}
 	}
 	for _, record := range m.data.RefreshTokens {
-		count(record.ClientID, record.UserID)
+		if record.RotatedAt == 0 && record.ExpiresAt > nowUnix {
+			count(record.ClientID, record.UserID)
+		}
 	}
 
 	clients := make([]OAuthClient, 0, len(m.data.Clients))

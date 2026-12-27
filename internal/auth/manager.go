@@ -968,6 +968,9 @@ func (m *Manager) ValidateAccessToken(token, resource string) (*Identity, error)
 		if !m.tokenValidForResource(record.Resource, resource, false) {
 			return nil, ErrInvalidToken
 		}
+		if m.clientRefusedLocked(record.ClientID) {
+			return nil, ErrInvalidToken
+		}
 
 		user, ok := m.data.Users[record.UserID]
 		if !ok {
@@ -2463,6 +2466,9 @@ func (m *Manager) credentialActiveLocked(identity *Identity, now time.Time) bool
 		record, ok := m.data.PersonalTokens[identity.CredentialID]
 		return ok && record.UserID == identity.UserID && (record.ExpiresAt == 0 || record.ExpiresAt > nowUnix)
 	case CredentialOAuth:
+		if m.clientRefusedLocked(identity.ClientID) {
+			return false
+		}
 		matches := func(userID, clientID, grantID, resource string) bool {
 			if userID != identity.UserID {
 				return false
@@ -2609,6 +2615,15 @@ func (m *Manager) clientRedirectURIsAllowed(client *clientRecord) bool {
 		}
 	}
 	return true
+}
+
+// clientRefusedLocked reports whether clientID names a stored client whose
+// redirect URIs no longer meet the redirect rules. Access tokens of such a
+// client stop working at once instead of running until they expire. A token
+// whose client record is gone is not judged here.
+func (m *Manager) clientRefusedLocked(clientID string) bool {
+	client, ok := m.data.Clients[clientID]
+	return ok && !m.clientRedirectURIsAllowed(client)
 }
 
 func (m *Manager) redirectOriginAllowed(parsed *url.URL) bool {

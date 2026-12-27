@@ -3780,7 +3780,7 @@ const adminDashboardTemplate = `
         <div class="panel">
           <div class="panel-head"><h3>OAuth-Clients</h3></div>
           <div class="panel-body stack">
-            <p class="hint">Programme, die sich am Gateway registriert haben. Ein Client mit dem Hinweis &bdquo;abgelehnt&ldquo; hat eine Weiterleitungsadresse, die die aktuellen Regeln nicht mehr erf&uuml;llt (zum Beispiel http statt https). Er bekommt keine Anmeldung und keine neuen Tokens mehr.</p>
+            <p class="hint">Programme, die sich am Gateway registriert haben. Ein Client mit dem Hinweis &bdquo;abgelehnt&ldquo; hat eine Weiterleitungsadresse, die die aktuellen Regeln nicht mehr erf&uuml;llt (zum Beispiel http statt https). Er bekommt keine Anmeldung und keine neuen Tokens mehr, und seine vorhandenen Tokens gelten sofort nicht mehr. Gez&auml;hlt werden nur g&uuml;ltige Tokens.</p>
             <div class="stack-sm">
               {{range .Clients}}
                 <div class="table-card" style="padding:.8rem 1rem; display:flex; align-items:flex-start; justify-content:space-between; gap:.8rem;">

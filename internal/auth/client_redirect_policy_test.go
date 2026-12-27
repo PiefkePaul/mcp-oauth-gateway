@@ -62,6 +62,13 @@ func TestStoredClientIsRefusedOnceItsRedirectOriginIsNoLongerAllowed(t *testing.
 	if err != nil {
 		t.Fatalf("exchange while the origin is allowed: %v", err)
 	}
+	identity, err := manager.ValidateAccessToken(tokens.AccessToken, params.Resource)
+	if err != nil {
+		t.Fatalf("access token while the origin is allowed: %v", err)
+	}
+	if _, ok := manager.RevalidateIdentity(identity); !ok {
+		t.Fatalf("revalidate while the origin is allowed")
+	}
 	pendingCode, err := manager.createAuthorizationCode(userID, params)
 	if err != nil {
 		t.Fatalf("create second code: %v", err)
@@ -78,6 +85,16 @@ func TestStoredClientIsRefusedOnceItsRedirectOriginIsNoLongerAllowed(t *testing.
 	}
 	if _, err := manager.refreshToken(client.ID, client.Secret, "client_secret_post", tokens.RefreshToken, params.Resource); !errors.Is(err, ErrInvalidClient) {
 		t.Fatalf("refresh after removal: want ErrInvalidClient, got %v", err)
+	}
+	// Tokens issued before the removal stop working at once.
+	if _, err := manager.ValidateAccessToken(tokens.AccessToken, params.Resource); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("access token after removal: want ErrInvalidToken, got %v", err)
+	}
+	if identity == nil {
+		t.Fatalf("no identity before the removal")
+	}
+	if _, ok := manager.RevalidateIdentity(identity); ok {
+		t.Fatalf("a running connection of a refused client must not be revalidated")
 	}
 }
 
@@ -109,9 +126,30 @@ func TestListOAuthClientsMarksRefusedClientsAndCountsLogins(t *testing.T) {
 		t.Fatalf("register client: %v", err)
 	}
 	userID := manager.ListUsers()[0].ID
+	// A refresh leaves the exchanged refresh token in the store for reuse
+	// detection. It must not be counted as a login.
 	manager.mu.Lock()
-	manager.issueTokenSetLocked(time.Now(), userID, allowed.ID, "", "mcp", "https://mcp.example.com/camoufox/mcp")
+	first := manager.issueTokenSetLocked(time.Now(), userID, allowed.ID, "", "mcp", "https://mcp.example.com/camoufox/mcp")
 	manager.mu.Unlock()
+	if _, err := manager.refreshToken(allowed.ID, "", "none", first.RefreshToken, "https://mcp.example.com/camoufox/mcp"); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	manager.mu.Lock()
+	for token, record := range manager.data.AccessTokens {
+		if token == first.AccessToken {
+			record.ExpiresAt = time.Now().Add(-time.Minute).Unix()
+		}
+	}
+	rotated := 0
+	for _, record := range manager.data.RefreshTokens {
+		if record.RotatedAt > 0 {
+			rotated++
+		}
+	}
+	manager.mu.Unlock()
+	if rotated != 1 {
+		t.Fatalf("want 1 exchanged refresh token in the store, got %d", rotated)
+	}
 
 	clients := manager.ListOAuthClients()
 	if len(clients) != 2 {
