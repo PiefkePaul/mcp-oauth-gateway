@@ -383,6 +383,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/admin/users/devices/delete":
 		s.handleAdminUserDeviceDelete(w, r)
 		return
+	case "/admin/users/tokens/delete":
+		s.handleAdminUserTokenDelete(w, r)
+		return
 	case "/admin/groups/create":
 		s.handleAdminGroupCreate(w, r)
 		return
