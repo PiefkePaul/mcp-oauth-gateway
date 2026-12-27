@@ -88,8 +88,10 @@ func New(cfg *config.Config, authManager *auth.Manager) (*Server, error) {
 	return server, nil
 }
 
-func Run(cfg *config.Config) error {
-	authManager, err := auth.NewManager(auth.Config{
+// authConfigFor translates the gateway configuration into the one of the
+// auth manager.
+func authConfigFor(cfg *config.Config) auth.Config {
+	return auth.Config{
 		StorePath:                  cfg.Auth.StorePath,
 		MasterKey:                  cfg.Auth.MasterKey,
 		AccessTokenTTL:             cfg.Auth.AccessTokenTTL,
@@ -110,7 +112,11 @@ func Run(cfg *config.Config) error {
 		AllowUnboundTokens:         cfg.Auth.AllowUnboundTokens,
 		RequireBoundPersonalTokens: !cfg.Auth.AllowUnboundPersonalTokens,
 		LazyClientRegistration:     cfg.Auth.LazyClientRegistration,
-	})
+	}
+}
+
+func Run(cfg *config.Config) error {
+	authManager, err := auth.NewManager(authConfigFor(cfg))
 	if err != nil {
 		return err
 	}

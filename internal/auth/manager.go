@@ -1023,7 +1023,7 @@ func (m *Manager) ValidateAccessToken(token, resource string) (*Identity, error)
 			_ = m.saveLocked()
 			return nil, ErrTokenExpired
 		}
-		if !m.tokenValidForResource(record.Resource, resource, false) {
+		if !m.tokenValidForResource(record.Resource, resource) {
 			return nil, ErrInvalidToken
 		}
 		if m.clientRefusedLocked(record.ClientID) {
@@ -1115,14 +1115,14 @@ func (m *Manager) baseURL(r *http.Request) string {
 // tokenValidForResource reports whether a token issued for tokenResource may
 // be used on requested. OAuth tokens must name exactly that resource; a token
 // without a resource, or for the gateway as a whole, is only accepted when
-// unbound tokens are allowed. Personal access tokens are created by the user
-// on purpose and stay gateway-wide unless they were bound to one resource.
-func (m *Manager) tokenValidForResource(tokenResource, requested string, personal bool) bool {
+// unbound tokens are allowed. Personal tokens have their own rule, see
+// personalTokenValidForResource.
+func (m *Manager) tokenValidForResource(tokenResource, requested string) bool {
 	if strings.TrimSpace(tokenResource) != "" && normalizeResource(tokenResource) == normalizeResource(requested) {
 		return true
 	}
 	if strings.TrimSpace(tokenResource) == "" || m.isGatewayWideResource(tokenResource) {
-		return personal || m.cfg.AllowUnboundTokens
+		return m.cfg.AllowUnboundTokens
 	}
 	return false
 }
@@ -2389,10 +2389,8 @@ func dummyPasswordHash() []byte {
 
 // changeUserPassword sets a new password and signs the user out everywhere
 // except the browser session keepSession, so a stolen session does not
-// survive the password change.
-// changeUserPassword sets a new password, ends every other browser session
-// and every OAuth login of the user, and with revokePersonalTokens also the
-// personal tokens.
+// survive the password change. It also ends every OAuth login of the user
+// and, with revokePersonalTokens, the personal tokens.
 func (m *Manager) changeUserPassword(userID, currentPassword, newPassword, keepSession string, revokePersonalTokens bool) error {
 	if strings.TrimSpace(currentPassword) == "" {
 		return fmt.Errorf("current password is required")
