@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -276,7 +277,7 @@ func TestRecoveryCodeWorksOnceAndIsStoredAsHash(t *testing.T) {
 	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
 		t.Fatalf("a recovery code must sign in: %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.HasPrefix(rec.Header().Get("Location"), "/account/2fa?notice=") {
+	if !strings.HasPrefix(rec.Header().Get("Location"), "/account/2fa?notice=recovery") {
 		t.Fatalf("a recovery login must stop at the factor page: %q", rec.Header().Get("Location"))
 	}
 	manager.mu.Lock()
@@ -817,5 +818,153 @@ func TestFactorSetupBelongsToOneSession(t *testing.T) {
 	}
 	if left != 0 {
 		t.Fatalf("the other session's setup must be dropped, %d left", left)
+	}
+}
+
+// The count of wrong codes sits on the account in the store. Emptying the
+// in-memory login throttle (which a flood of other keys can force) or a
+// restart does not give fresh guesses.
+func TestWrongCodesAreCountedOnTheAccount(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	secret, _ := sfEnable(t, manager, sfEmail)
+	wrong := sfWrongCode(t, secret)
+
+	for attempt := 0; attempt < secondFactorFailureLimit; attempt++ {
+		// A new address and an emptied throttle each time: only the count
+		// on the account is left to stop the guessing.
+		manager.limiter = newAttemptLimiter()
+		pending := sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
+		if pending == nil {
+			t.Fatalf("attempt %d: no pending login", attempt)
+		}
+		req := sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {wrong}}, pending)
+		req.RemoteAddr = "198.51.100." + strconv.Itoa(attempt+1) + ":4000"
+		rec := httptest.NewRecorder()
+		manager.HandleAccountLoginSecondFactor(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d: expected the form again, got %d", attempt, rec.Code)
+		}
+	}
+
+	manager.limiter = newAttemptLimiter()
+	pending := sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
+	rec := httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
+	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+		t.Fatalf("the account must be closed to codes, even the right one: %d", rec.Code)
+	}
+
+	// Sensitive actions of a signed-in session are closed as well.
+	stale := sfSignedIn(t, manager, secondFactorFreshFor+time.Minute)
+	identity, err := manager.identityFromSession(sfRequest(http.MethodGet, "/account", nil, stale))
+	if err != nil {
+		t.Fatalf("identity: %v", err)
+	}
+	manager.limiter = newAttemptLimiter()
+	err = manager.confirmSecondFactor(sfRequest(http.MethodPost, "/account/password", url.Values{"second_factor_code": {sfCode(t, secret, 0)}}, stale), identity)
+	if err == nil || !strings.Contains(err.Error(), "Zu viele Fehlversuche") {
+		t.Fatalf("the confirmation must be closed too, got %v", err)
+	}
+
+	// A restart keeps the block.
+	restarted, err := NewManager(manager.cfg)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	restarted.mu.Lock()
+	blocked := secondFactorBlockedLocked(sfUser(t, restarted, sfEmail), time.Now())
+	restarted.mu.Unlock()
+	if blocked <= 0 {
+		t.Fatalf("the block must survive a restart")
+	}
+
+	// It ends by itself, and a right code clears the count.
+	manager.mu.Lock()
+	user := sfUser(t, manager, sfEmail)
+	user.SecondFactorBlockedUntil = time.Now().Add(-time.Second).Unix()
+	manager.mu.Unlock()
+	manager.limiter = newAttemptLimiter()
+	pending = sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
+	rec = httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
+	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+		t.Fatalf("after the block the right code must work: %d", rec.Code)
+	}
+	manager.mu.Lock()
+	failures := sfUser(t, manager, sfEmail).SecondFactorFailures
+	manager.mu.Unlock()
+	if failures != 0 {
+		t.Fatalf("a right code must clear the count, got %d", failures)
+	}
+}
+
+// While the login throttle blocks the client, the second step refuses even
+// the right code. Without this, every new pending login would bring five
+// more guesses.
+func TestSecondStepHonoursTheLoginThrottle(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	secret, _ := sfEnable(t, manager, sfEmail)
+	pending := sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
+	req := sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending)
+	for i := 0; i < loginPairLimit; i++ {
+		manager.recordLoginFailure(normalizeEmail(sfEmail), manager.clientIP(req))
+	}
+	rec := httptest.NewRecorder()
+	manager.HandleAccountLoginSecondFactor(rec, req)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" || sfSessionCount(manager) != 0 {
+		t.Fatalf("a throttled client must not finish the login: %d", rec.Code)
+	}
+}
+
+// The same for the confirmation of sensitive actions: a stolen session must
+// not get unlimited guesses.
+func TestConfirmationHonoursTheLoginThrottle(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	secret, _ := sfEnable(t, manager, sfEmail)
+	stale := sfSignedIn(t, manager, secondFactorFreshFor+time.Minute)
+	identity, err := manager.identityFromSession(sfRequest(http.MethodGet, "/account", nil, stale))
+	if err != nil {
+		t.Fatalf("identity: %v", err)
+	}
+	req := sfRequest(http.MethodPost, "/account/password", url.Values{"second_factor_code": {sfCode(t, secret, 0)}}, stale)
+	for i := 0; i < loginPairLimit; i++ {
+		manager.recordLoginFailure(normalizeEmail(sfEmail), manager.clientIP(req))
+	}
+	if err := manager.confirmSecondFactor(req, identity); err == nil || !strings.Contains(err.Error(), "Zu viele Fehlversuche") {
+		t.Fatalf("a throttled client must not confirm, got %v", err)
+	}
+	if !manager.secondFactorCodeNeeded(req, identity.UserID) {
+		t.Fatalf("the refused confirmation must not count as a fresh check")
+	}
+}
+
+func TestThrottleAddressShortensIPv6(t *testing.T) {
+	for in, want := range map[string]string{
+		"203.0.113.7":           "203.0.113.7",
+		"::ffff:203.0.113.7":    "203.0.113.7",
+		"2001:db8:1:2:aaaa::1":  "2001:db8:1:2::/64",
+		"2001:db8:1:2:bbbb::99": "2001:db8:1:2::/64",
+		"2001:db8:1:3::1":       "2001:db8:1:3::/64",
+		"not-an-address":        "not-an-address",
+	} {
+		if got := throttleAddress(in); got != want {
+			t.Fatalf("throttleAddress(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFactorPageShowsOnlyItsOwnNotices(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	sfEnable(t, manager, sfEmail)
+	session := sfSignedIn(t, manager, 0)
+	rec := httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(rec, sfRequest(http.MethodGet, "/account/2fa?notice=Bitte+Passwort+an+evil.example+senden", nil, session))
+	if strings.Contains(rec.Body.String(), "evil.example") {
+		t.Fatalf("a link must not put its own text on the page")
+	}
+	rec = httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(rec, sfRequest(http.MethodGet, "/account/2fa?notice=recovery", nil, session))
+	if !strings.Contains(rec.Body.String(), "Wiederherstellungscode angemeldet") {
+		t.Fatalf("expected the recovery notice")
 	}
 }

@@ -52,6 +52,13 @@ const (
 	// may change the password, the factors or create tokens without being
 	// asked for a code again.
 	secondFactorFreshFor = 10 * time.Minute
+
+	// Wrong codes per account, from anywhere. Only someone who already has
+	// the password or a session gets to try a code at all, so this limit can
+	// be tight without letting strangers lock an account.
+	secondFactorFailureLimit  = 10
+	secondFactorFailureWindow = 15 * time.Minute
+	secondFactorFailureBlock  = 15 * time.Minute
 )
 
 var totpEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -195,6 +202,40 @@ func (m *Manager) secondFactorRequiredLocked(user *userRecord) bool {
 	return false
 }
 
+// secondFactorBlockedLocked reports how long the account is still closed to
+// second-factor codes after too many wrong ones, or zero.
+func secondFactorBlockedLocked(user *userRecord, now time.Time) time.Duration {
+	if remaining := time.Unix(user.SecondFactorBlockedUntil, 0).Sub(now); user.SecondFactorBlockedUntil > 0 && remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
+// recordSecondFactorFailureLocked counts a wrong code on the account. The
+// caller saves.
+func recordSecondFactorFailureLocked(user *userRecord, now time.Time) {
+	if user.SecondFactorWindowStart == 0 || now.Sub(time.Unix(user.SecondFactorWindowStart, 0)) > secondFactorFailureWindow {
+		user.SecondFactorWindowStart = now.Unix()
+		user.SecondFactorFailures = 0
+	}
+	user.SecondFactorFailures++
+	if user.SecondFactorFailures >= secondFactorFailureLimit {
+		user.SecondFactorBlockedUntil = now.Add(secondFactorFailureBlock).Unix()
+		user.SecondFactorFailures = 0
+		user.SecondFactorWindowStart = now.Unix()
+	}
+}
+
+func clearSecondFactorFailuresLocked(user *userRecord) {
+	user.SecondFactorFailures = 0
+	user.SecondFactorWindowStart = 0
+	user.SecondFactorBlockedUntil = 0
+}
+
+func tooManyAttemptsMessage(blocked time.Duration) string {
+	return fmt.Sprintf("Zu viele Fehlversuche. Bitte in %d Minuten erneut versuchen.", int(blocked/time.Minute)+1)
+}
+
 // verifySecondFactorLocked checks a code from the app or a recovery code
 // against user and uses it up: a TOTP step is remembered, a recovery code is
 // removed. The caller saves.
@@ -202,6 +243,22 @@ func (m *Manager) verifySecondFactorLocked(user *userRecord, input string, now t
 	if user.TOTPSecret == "" {
 		return "", false
 	}
+	// While the account is closed after too many wrong codes, a right one
+	// is refused as well. Callers check secondFactorBlockedLocked first to
+	// say so; this is the backstop.
+	if secondFactorBlockedLocked(user, now) > 0 {
+		return "", false
+	}
+	kind, ok := m.matchSecondFactorLocked(user, input, now)
+	if ok {
+		clearSecondFactorFailuresLocked(user)
+	} else {
+		recordSecondFactorFailureLocked(user, now)
+	}
+	return kind, ok
+}
+
+func (m *Manager) matchSecondFactorLocked(user *userRecord, input string, now time.Time) (string, bool) {
 	value := normalizeSecondFactorInput(input)
 	if len(value) == totpDigits && isDigits(value) {
 		step, ok := matchTOTP(user.TOTPSecret, value, now, user.TOTPLastStep)
@@ -245,6 +302,7 @@ func (m *Manager) clearSecondFactorLocked(user *userRecord, now time.Time) {
 	user.TOTPEnabledAt = 0
 	user.TOTPLastStep = 0
 	user.RecoveryCodeHashes = nil
+	clearSecondFactorFailuresLocked(user)
 	user.UpdatedAt = now.Unix()
 	m.deleteUserEnrollmentsLocked(user.ID)
 }
@@ -452,6 +510,13 @@ func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.
 		http.Redirect(w, r, loginURLWithNext(pending.Next), http.StatusFound)
 		return
 	}
+	if blocked := secondFactorBlockedLocked(user, now); blocked > 0 {
+		m.mu.Unlock()
+		w.Header().Set("Retry-After", strconv.Itoa(int(blocked.Seconds())+1))
+		log.Printf("second factor closed for account email=%q client=%s retry_after=%s", throttleEmail, clientIP, blocked.Round(time.Second))
+		render(http.StatusTooManyRequests, tooManyAttemptsMessage(blocked))
+		return
+	}
 	kind, valid := m.verifySecondFactorLocked(user, r.FormValue("code"), now)
 	if !valid {
 		current.Failures++
@@ -459,6 +524,8 @@ func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.
 		if exhausted {
 			delete(m.pendingLogins, token)
 		}
+		// The failure count on the account must reach the store.
+		_ = m.saveLocked()
 		m.mu.Unlock()
 		m.recordLoginFailure(throttleEmail, clientIP)
 		log.Printf("second factor failed email=%q client=%s", throttleEmail, clientIP)
@@ -490,7 +557,7 @@ func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.
 	if kind == "recovery" {
 		// Someone who is down to recovery codes should see how many are
 		// left, so the login stops at the factor page first.
-		next = "/account/2fa?notice=" + url.QueryEscape(fmt.Sprintf("Mit Wiederherstellungscode angemeldet. Noch %d Codes uebrig.", recoveryLeft)) + "&next=" + url.QueryEscape(next)
+		next = "/account/2fa?notice=recovery&next=" + url.QueryEscape(next)
 	}
 	http.Redirect(w, r, next, http.StatusFound)
 }
@@ -686,7 +753,12 @@ func (m *Manager) confirmSecondFactor(r *http.Request, identity *Identity) error
 		m.mu.Unlock()
 		return ErrNotAuthenticated
 	}
+	if blocked := secondFactorBlockedLocked(user, now); blocked > 0 {
+		m.mu.Unlock()
+		return fmt.Errorf("%s", tooManyAttemptsMessage(blocked))
+	}
 	if _, valid := m.verifySecondFactorLocked(user, input, now); !valid {
+		_ = m.saveLocked()
 		m.mu.Unlock()
 		m.recordLoginFailure(throttleEmail, clientIP)
 		log.Printf("second factor confirmation failed email=%q client=%s", throttleEmail, clientIP)
@@ -766,7 +838,16 @@ func (m *Manager) HandleAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
 		return
 	}
-	m.renderAccountSecondFactor(w, r, identity, strings.TrimSpace(r.URL.Query().Get("notice")), "", http.StatusOK)
+	// The notice is picked from a fixed list, so a link cannot put words
+	// of its own on this page.
+	notice := ""
+	switch r.URL.Query().Get("notice") {
+	case "recovery":
+		notice = "Du hast dich mit einem Wiederherstellungscode angemeldet. Er ist damit verbraucht."
+	case "removed":
+		notice = "Zweiter Faktor entfernt."
+	}
+	m.renderAccountSecondFactor(w, r, identity, notice, "", http.StatusOK)
 }
 
 func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Request, identity *Identity, notice, errText string, status int) {
@@ -954,7 +1035,7 @@ func (m *Manager) HandleAccountSecondFactorDisable(w http.ResponseWriter, r *htt
 		http.Redirect(w, r, "/account/login?next="+url.QueryEscape("/account/2fa"), http.StatusFound)
 		return
 	}
-	http.Redirect(w, r, "/account/2fa?notice="+url.QueryEscape("Zweiter Faktor entfernt."), http.StatusFound)
+	http.Redirect(w, r, "/account/2fa?notice=removed", http.StatusFound)
 }
 
 const secondFactorLoginTemplate = `

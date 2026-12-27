@@ -243,6 +243,12 @@ type userRecord struct {
 	// that step or older are refused, so a code works once.
 	TOTPLastStep       int64    `json:"totp_last_step,omitempty"`
 	RecoveryCodeHashes []string `json:"recovery_code_hashes,omitempty"`
+	// Wrong second-factor codes are counted on the account itself, in the
+	// store. Unlike the in-memory login throttle this count cannot be
+	// pushed out by a flood of other keys and survives a restart.
+	SecondFactorFailures     int   `json:"second_factor_failures,omitempty"`
+	SecondFactorWindowStart  int64 `json:"second_factor_window_start,omitempty"`
+	SecondFactorBlockedUntil int64 `json:"second_factor_blocked_until,omitempty"`
 }
 
 type groupRecord struct {
