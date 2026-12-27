@@ -21,6 +21,11 @@ type User struct {
 	GroupNames []string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	// SecondFactorEnabled says whether the account has an authenticator
+	// app set up; SecondFactorRequired whether the configuration demands
+	// one for it.
+	SecondFactorEnabled  bool
+	SecondFactorRequired bool
 }
 
 type Group struct {
@@ -838,6 +843,9 @@ func (m *Manager) userSummaryLocked(user *userRecord) User {
 		GroupNames: m.groupNamesLocked(groupIDs),
 		CreatedAt:  time.Unix(user.CreatedAt, 0),
 		UpdatedAt:  time.Unix(user.UpdatedAt, 0),
+
+		SecondFactorEnabled:  user.TOTPSecret != "",
+		SecondFactorRequired: m.secondFactorRequiredLocked(user),
 	}
 }
 

@@ -112,6 +112,7 @@ func authConfigFor(cfg *config.Config) auth.Config {
 		AllowUnboundTokens:         cfg.Auth.AllowUnboundTokens,
 		RequireBoundPersonalTokens: !cfg.Auth.AllowUnboundPersonalTokens,
 		LazyClientRegistration:     cfg.Auth.LazyClientRegistration,
+		RequireSecondFactor:        cfg.Auth.RequireSecondFactor,
 	}
 }
 
@@ -242,6 +243,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/account/login":
 		s.authManager.HandleAccountLogin(w, r)
 		return
+	case "/account/login/2fa":
+		s.authManager.HandleAccountLoginSecondFactor(w, r)
+		return
+	case "/account/login/2fa/setup":
+		s.authManager.HandleAccountLoginSecondFactorSetup(w, r)
+		return
+	case "/account/2fa":
+		s.authManager.HandleAccountSecondFactor(w, r)
+		return
+	case "/account/2fa/confirm":
+		s.authManager.HandleAccountSecondFactorConfirm(w, r)
+		return
+	case "/account/2fa/recovery":
+		s.authManager.HandleAccountSecondFactorRecovery(w, r)
+		return
+	case "/account/2fa/disable":
+		s.authManager.HandleAccountSecondFactorDisable(w, r)
+		return
 	case "/account/logout":
 		s.authManager.HandleAccountLogout(w, r)
 		return
@@ -310,6 +329,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/admin/users/password":
 		s.handleAdminUserPassword(w, r)
+		return
+	case "/admin/users/2fa/reset":
+		s.handleAdminUserSecondFactorReset(w, r)
 		return
 	case "/admin/users/delete":
 		s.handleAdminUserDelete(w, r)

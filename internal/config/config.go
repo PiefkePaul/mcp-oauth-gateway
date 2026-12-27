@@ -94,6 +94,9 @@ type AuthConfig struct {
 	// LazyClientRegistration is "off", "allowlist" or "open"; see the auth
 	// package.
 	LazyClientRegistration string
+	// RequireSecondFactor is "off", "admins" or "all": who must have a
+	// second factor to sign in in the browser.
+	RequireSecondFactor string
 	// TrustedProxies are the peers whose forwarding headers are believed
 	// when throttling by client address; empty means loopback and private
 	// networks.
@@ -432,6 +435,7 @@ func Load() (*Config, error) {
 			AllowUnboundTokens:         getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_TOKENS", false),
 			AllowUnboundPersonalTokens: getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS", true),
 			LazyClientRegistration:     getEnvOrDefault("MCP_GATEWAY_LAZY_CLIENT_REGISTRATION", "allowlist"),
+			RequireSecondFactor:        strings.ToLower(strings.TrimSpace(getEnvOrDefault("MCP_GATEWAY_REQUIRE_2FA", "off"))),
 		},
 		DockerManagement: DockerManagementConfig{
 			Enabled:         getBoolEnv("MCP_GATEWAY_DOCKER_MANAGEMENT_ENABLED", false),
@@ -511,6 +515,13 @@ func Load() (*Config, error) {
 	cfg.StdioInstaller.StoreDir = filepath.Clean(strings.TrimSpace(cfg.StdioInstaller.StoreDir))
 	if !filepath.IsAbs(cfg.StdioInstaller.StoreDir) {
 		return nil, fmt.Errorf("MCP_GATEWAY_STDIO_STORE_DIR must be an absolute path")
+	}
+
+	// A typo here must not quietly switch the requirement off.
+	switch cfg.Auth.RequireSecondFactor {
+	case "off", "admins", "all":
+	default:
+		return nil, fmt.Errorf("MCP_GATEWAY_REQUIRE_2FA must be off, admins or all")
 	}
 
 	if (cfg.BootstrapEmail == "") != (cfg.BootstrapPassword == "") {

@@ -94,6 +94,11 @@ type Config struct {
 	// (only for redirect URIs under AllowedRedirectOrigins, the default) or
 	// "open" (any valid redirect URI, the old behaviour).
 	LazyClientRegistration string
+	// RequireSecondFactor says who must have a second factor to sign in in
+	// the browser: "off" (nobody, the default), "admins" or "all". Anyone
+	// may set one up regardless. An account that must have one and has none
+	// sets it up at login, before it gets a session.
+	RequireSecondFactor string
 	// TrustedProxies are the peers whose forwarding headers are believed
 	// when working out a client address for throttling. Empty means
 	// loopback and private networks.
@@ -116,6 +121,10 @@ type Manager struct {
 	resourceLister        ResourceLister
 	changeListener        func()
 	accountConnections    AccountConnectionsLister
+	// pendingLogins and enrollments are short-lived and kept in memory
+	// only: a restart makes the user start the login or the setup again.
+	pendingLogins map[string]*pendingLogin
+	enrollments   map[string]*pendingEnrollment
 }
 
 // AccountConnection is one service with upstream OAuth on the account page:
@@ -225,6 +234,15 @@ type userRecord struct {
 	GroupIDs     []string `json:"group_ids,omitempty"`
 	CreatedAt    int64    `json:"created_at"`
 	UpdatedAt    int64    `json:"updated_at"`
+	// TOTPSecret is the base32 secret shared with the authenticator app.
+	// The app needs the secret itself, so it cannot be stored as a hash; it
+	// is protected by the store's encryption.
+	TOTPSecret    string `json:"totp_secret,omitempty"`
+	TOTPEnabledAt int64  `json:"totp_enabled_at,omitempty"`
+	// TOTPLastStep is the time step of the last accepted code. Codes of
+	// that step or older are refused, so a code works once.
+	TOTPLastStep       int64    `json:"totp_last_step,omitempty"`
+	RecoveryCodeHashes []string `json:"recovery_code_hashes,omitempty"`
 }
 
 type groupRecord struct {
@@ -238,6 +256,9 @@ type sessionRecord struct {
 	Token     string `json:"token"`
 	UserID    string `json:"user_id"`
 	ExpiresAt int64  `json:"expires_at"`
+	// SecondFactorAt is when this session last passed a second-factor
+	// check, zero if never.
+	SecondFactorAt int64 `json:"second_factor_at,omitempty"`
 }
 
 type clientRecord struct {
@@ -372,6 +393,9 @@ type authorizeParams struct {
 }
 
 func NewManager(cfg Config) (*Manager, error) {
+	if !ValidSecondFactorMode(cfg.RequireSecondFactor) {
+		return nil, fmt.Errorf("RequireSecondFactor must be off, admins or all, got %q", cfg.RequireSecondFactor)
+	}
 	manager := &Manager{
 		cfg:     cfg,
 		limiter: newAttemptLimiter(),
@@ -678,14 +702,10 @@ func (m *Manager) HandleAccountRegister(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
-		if err := m.startSession(w, r, user.ID); err != nil {
+		if _, err := m.finishPasswordStep(w, r, user.ID, next); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if next == "" {
-			next = "/account"
-		}
-		http.Redirect(w, r, next, http.StatusFound)
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
@@ -746,16 +766,20 @@ func (m *Manager) HandleAccountLogin(w http.ResponseWriter, r *http.Request) {
 			renderLoginError(http.StatusOK, "Invalid email or password")
 			return
 		}
-		m.recordLoginSuccess(throttleEmail, clientIP)
-		log.Printf("login succeeded email=%q client=%s admin=%t", user.Email, clientIP, user.IsAdmin)
-		if err := m.startSession(w, r, user.ID); err != nil {
+		// With a second step still to come the login has not succeeded
+		// yet: the failure count is only cleared once it has, so a known
+		// password does not buy fresh guesses at the code.
+		done, err := m.finishPasswordStep(w, r, user.ID, next)
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if next == "" {
-			next = "/account"
+		if done {
+			m.recordLoginSuccess(throttleEmail, clientIP)
+			log.Printf("login succeeded email=%q client=%s admin=%t", user.Email, clientIP, user.IsAdmin)
+		} else {
+			log.Printf("login password accepted, second step pending email=%q client=%s", user.Email, clientIP)
 		}
-		http.Redirect(w, r, next, http.StatusFound)
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
@@ -823,6 +847,10 @@ func (m *Manager) HandleAccountPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if err := m.confirmSecondFactor(r, identity); err != nil {
+		m.renderAccount(w, r, identity, "", err.Error())
+		return
+	}
 	newPassword := r.FormValue("new_password")
 	if newPassword != r.FormValue("confirm_password") {
 		m.renderAccount(w, r, identity, "", "New password confirmation does not match")
@@ -887,6 +915,10 @@ func (m *Manager) HandleAccountTokenCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if err := m.confirmSecondFactor(r, identity); err != nil {
+		m.renderAccount(w, r, identity, "", err.Error(), "")
+		return
+	}
 	days := 180
 	if rawDays := strings.TrimSpace(r.FormValue("expires_days")); rawDays != "" {
 		parsedDays, err := strconv.Atoi(rawDays)
@@ -1003,6 +1035,8 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 		"PersonalTokens": m.ListUserPersonalAccessTokens(identity.UserID),
 		"TokenRoutes":    m.accountResourceOptions(identity),
 		"UnboundRefused": m.cfg.RequireBoundPersonalTokens,
+		"SecondFactor":   m.secondFactorStatus(identity.UserID),
+		"NeedCode":       m.secondFactorCodeNeeded(r, identity.UserID),
 		"Notice":         notice,
 		"Error":          errText,
 		"NewBearerToken": token,
@@ -2462,11 +2496,20 @@ func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
 }
 
 func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+	return m.startSessionWithSecondFactor(w, r, userID, time.Time{})
+}
+
+// startSessionWithSecondFactor starts a session and notes when it passed
+// the second-factor check; the zero time means it did not.
+func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Request, userID string, secondFactorAt time.Time) error {
 	now := time.Now()
 	session := &sessionRecord{
 		Token:     randomToken(32),
 		UserID:    userID,
 		ExpiresAt: now.Add(m.cfg.SessionTTL).Unix(),
+	}
+	if !secondFactorAt.IsZero() {
+		session.SecondFactorAt = secondFactorAt.Unix()
 	}
 
 	m.mu.Lock()
@@ -2518,6 +2561,16 @@ func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
 	}
 	user, ok := m.data.Users[session.UserID]
 	if !ok {
+		return nil, ErrNotAuthenticated
+	}
+	// A session only counts if it went through the second step whenever
+	// the account has a factor, and an account that must have a factor
+	// and has none gets no session at all. Both cases lead back to the
+	// login, which asks for the code or starts the setup.
+	if user.TOTPSecret != "" && session.SecondFactorAt == 0 {
+		return nil, ErrNotAuthenticated
+	}
+	if user.TOTPSecret == "" && m.secondFactorRequiredLocked(user) {
 		return nil, ErrNotAuthenticated
 	}
 	identity := m.identityForUserLocked(user)
@@ -3251,6 +3304,14 @@ const accountTemplate = `
   <div class="stat-tile"><div class="label">Gruppen</div><div class="value" style="font-size:1.05rem;">{{if .GroupNames}}{{range $idx, $name := .GroupNames}}{{if $idx}}, {{end}}{{$name}}{{end}}{{else}}keine{{end}}</div></div>
   <div class="stat-tile"><div class="label">Ger&auml;te</div><div class="value">{{len .Devices}}</div></div>
 </div>
+<div>
+  <div class="fieldset-title" style="margin-top:0;">Zweiter Faktor</div>
+  <p class="hint">
+    {{if .SecondFactor.Enabled}}<span class="pill pill-success">aktiv</span> Authenticator-App, {{.SecondFactor.RecoveryCodesLeft}} Wiederherstellungscodes &uuml;brig.
+    {{else}}<span class="pill pill-warning">nicht eingerichtet</span> Die Anmeldung braucht nur das Passwort.{{end}}
+    <a href="/account/2fa">{{if .SecondFactor.Enabled}}Verwalten{{else}}Jetzt einrichten{{end}}</a>
+  </p>
+</div>
 <div class="cluster">
   <a class="btn btn-ghost btn-sm" href="/">Katalog</a>
   {{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin-Dashboard &ouml;ffnen</a>{{end}}
@@ -3350,6 +3411,13 @@ const accountTemplate = `
       <p class="hint">Dein Account darf derzeit keine Route nutzen. Ohne Route l&auml;sst sich kein Token erstellen.</p>
     {{end}}
   </div>
+  {{if .NeedCode}}
+  <div class="field full" style="margin-top:0;">
+    <label for="token_second_factor_code">Code aus der Authenticator-App</label>
+    <input id="token_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    <p class="hint">Die letzte Best&auml;tigung mit dem zweiten Faktor liegt mehr als 10 Minuten zur&uuml;ck.</p>
+  </div>
+  {{end}}
   <div class="full">
     <button type="submit" class="btn btn-sm"{{if not .TokenRoutes}} disabled{{end}}>Bearer Token erstellen</button>
   </div>
@@ -3412,6 +3480,12 @@ const accountTemplate = `
       <label for="confirm_password">Neues Passwort best&auml;tigen</label>
       <input id="confirm_password" name="confirm_password" type="password" minlength="10" required autocomplete="new-password">
     </div>
+    {{if .NeedCode}}
+    <div class="field">
+      <label for="password_second_factor_code">Code aus der Authenticator-App</label>
+      <input id="password_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    </div>
+    {{end}}
     <label class="checkbox-row"><input type="checkbox" name="revoke_personal_tokens" value="1" checked><span>Auch alle Bearer Tokens widerrufen (empfohlen, wenn das alte Passwort bekannt geworden sein k&ouml;nnte)</span></label>
     <button type="submit" class="btn btn-sm" style="width:fit-content;">Passwort speichern</button>
   </form>

@@ -105,6 +105,9 @@ type dashboardUserView struct {
 	DeviceCount int
 	CreatedAt   string
 	UpdatedAt   string
+
+	SecondFactorEnabled  bool
+	SecondFactorRequired bool
 }
 
 type dashboardUserDetailView struct {
@@ -116,6 +119,9 @@ type dashboardUserDetailView struct {
 	CreatedAt string
 	UpdatedAt string
 	Devices   []dashboardUserDeviceView
+
+	SecondFactorEnabled  bool
+	SecondFactorRequired bool
 }
 
 type dashboardUserDeviceView struct {
@@ -864,6 +870,43 @@ func (s *Server) handleAdminUserPassword(w http.ResponseWriter, r *http.Request)
 	http.Redirect(w, r, adminUserRedirectURL(strings.TrimSpace(r.FormValue("user_id")), "User password updated", ""), http.StatusFound)
 }
 
+func (s *Server) handleAdminUserSecondFactorReset(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	if !s.authManager.ValidateCSRF(r) {
+		http.Error(w, "invalid CSRF token", http.StatusBadRequest)
+		return
+	}
+
+	// The form's required box is only checked by the browser.
+	if r.FormValue("confirm_second_factor_reset") != "1" {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Nicht zurueckgesetzt: Bitte bestaetigen, dass der zweite Faktor dieses Nutzers entfernt werden soll.", http.StatusBadRequest)
+		return
+	}
+	userID := strings.TrimSpace(r.FormValue("user_id"))
+	if err := s.authManager.ResetUserSecondFactor(userID); err != nil {
+		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
+		return
+	}
+	if userID == identity.UserID {
+		// The admin reset their own factor and was signed out with it.
+		http.Redirect(w, r, "/account/login?next="+url.QueryEscape("/admin?tab=users"), http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, adminUserRedirectURL(userID, "Zweiter Faktor zurueckgesetzt", ""), http.StatusFound)
+}
+
 func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	identity, ok := s.requireAdmin(w, r)
 	if !ok {
@@ -1533,6 +1576,9 @@ func (s *Server) renderAdminDashboard(w http.ResponseWriter, r *http.Request, id
 			DeviceCount: len(devices),
 			CreatedAt:   user.CreatedAt.Format("2006-01-02 15:04"),
 			UpdatedAt:   user.UpdatedAt.Format("2006-01-02 15:04"),
+
+			SecondFactorEnabled:  user.SecondFactorEnabled,
+			SecondFactorRequired: user.SecondFactorRequired,
 		})
 	}
 	selectedUser := s.dashboardSelectedUser(r)
@@ -1675,6 +1721,9 @@ func (s *Server) dashboardSelectedUser(r *http.Request) *dashboardUserDetailView
 		CreatedAt: user.CreatedAt.Format("2006-01-02 15:04"),
 		UpdatedAt: user.UpdatedAt.Format("2006-01-02 15:04"),
 		Devices:   deviceViews,
+
+		SecondFactorEnabled:  user.SecondFactorEnabled,
+		SecondFactorRequired: user.SecondFactorRequired,
 	}
 }
 
@@ -3603,7 +3652,7 @@ const adminDashboardTemplate = `
             {{range .Users}}
               <tr>
                 <td><div class="row-title">{{.Email}}</div><div class="row-sub mono">{{.ID}}</div></td>
-                <td>{{if .IsAdmin}}<span class="pill pill-info">Admin</span>{{else}}<span class="pill pill-neutral">Nutzer</span>{{end}}</td>
+                <td>{{if .IsAdmin}}<span class="pill pill-info">Admin</span>{{else}}<span class="pill pill-neutral">Nutzer</span>{{end}} {{if .SecondFactorEnabled}}<span class="pill pill-success">2FA</span>{{else if .SecondFactorRequired}}<span class="pill pill-warning">2FA fehlt</span>{{end}}</td>
                 <td>{{if .Groups}}{{.Groups}}{{else}}<span class="hint">keine</span>{{end}}</td>
                 <td class="mono">{{.DeviceCount}}</td>
                 <td style="text-align:right;"><a class="btn btn-sm btn-ghost" href="/admin?tab=users&amp;user={{.ID}}">Details</a></td>
@@ -3687,6 +3736,24 @@ const adminDashboardTemplate = `
                     </label>
                     <button type="submit" class="btn btn-sm" style="margin-top:.6rem;">Passwort setzen</button>
                   </form>
+
+                  <div>
+                    <div class="fieldset-title" style="margin-top:0;">Zweiter Faktor</div>
+                    {{if .SecondFactorEnabled}}
+                    <form method="post" action="/admin/users/2fa/reset">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                      <input type="hidden" name="user_id" value="{{.ID}}">
+                      <p class="hint">Authenticator-App ist eingerichtet. Zur&uuml;cksetzen hilft, wenn das Ger&auml;t und die Wiederherstellungscodes weg sind.</p>
+                      <label class="confirm-check">
+                        <input type="checkbox" name="confirm_second_factor_reset" value="1" required>
+                        <span>Ich will den zweiten Faktor und die Wiederherstellungscodes von <strong>{{.Email}}</strong> entfernen. Die Browser-Sitzungen des Nutzers werden abgemeldet.{{if .SecondFactorRequired}} Bei der n&auml;chsten Anmeldung muss der Nutzer einen neuen Faktor einrichten.{{else}} Danach reicht dem Nutzer wieder das Passwort.{{end}}</span>
+                      </label>
+                      <button type="submit" class="btn btn-sm btn-danger" style="margin-top:.6rem;">Zweiten Faktor zur&uuml;cksetzen</button>
+                    </form>
+                    {{else}}
+                    <p class="hint">Nicht eingerichtet.{{if .SecondFactorRequired}} F&uuml;r dieses Konto Pflicht: die n&auml;chste Anmeldung f&uuml;hrt durch die Einrichtung.{{end}}</p>
+                    {{end}}
+                  </div>
 
                   <form method="post" action="/admin/users/delete">
                     <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
