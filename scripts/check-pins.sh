@@ -24,14 +24,20 @@ done
 
 for file in "$root"/Dockerfile "$root"/Dockerfile.*; do
   [ -f "$file" ] || continue
-  stages=$(grep -iE '^[[:space:]]*FROM[[:space:]]' "$file" | sed -nE 's/.*[[:space:]][Aa][Ss][[:space:]]+([^[:space:]]+)[[:space:]]*$/\1/p')
-  bad=$(grep -inE '^[[:space:]]*FROM[[:space:]]' "$file" | while IFS= read -r line; do
-    image=$(printf '%s\n' "$line" | sed -E 's/^[0-9]+:[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]+(--[^[:space:]]+[[:space:]]+)*([^[:space:]]+).*/\2/')
-    [ "$image" = "scratch" ] && continue
-    # An earlier build stage is not an image from a registry.
-    if printf '%s\n' "$stages" | grep -qxF -- "$image"; then continue; fi
-    printf '%s\n' "$image" | grep -qE '@sha256:[0-9a-f]{64}$' || printf '%s\n' "$line"
-  done)
+  # Stage names count only from the line after the one that declares them:
+  # "FROM debian AS debian" is an image from a registry, "FROM build" after
+  # "... AS build" is not.
+  bad=$(awk '
+    tolower($1) == "from" {
+      i = 2
+      while (i <= NF && $i ~ /^--/) i++
+      image = $i
+      alias = ""
+      if (tolower($(i + 1)) == "as") alias = tolower($(i + 2))
+      if (image != "scratch" && !(tolower(image) in stage) && image !~ /@sha256:[0-9a-f]+$/) print NR ": " $0
+      else if (image ~ /@sha256:/ && length(image) - index(image, "@sha256:") - 7 != 64) print NR ": " $0
+      if (alias != "") stage[alias] = 1
+    }' "$file")
   if [ -n "$bad" ]; then
     echo "$file: base image without digest (FROM image:tag@sha256:<64 hex>):"
     echo "$bad"
