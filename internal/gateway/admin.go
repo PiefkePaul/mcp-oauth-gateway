@@ -856,7 +856,7 @@ func (s *Server) handleAdminUserPassword(w http.ResponseWriter, r *http.Request)
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", "Passwort nicht geaendert: Bitte bestaetigen, dass das Passwort dieses Nutzers ueberschrieben werden soll.", http.StatusBadRequest)
 		return
 	}
-	if err := s.authManager.SetUserPassword(strings.TrimSpace(r.FormValue("user_id")), r.FormValue("password")); err != nil {
+	if err := s.authManager.SetUserPassword(strings.TrimSpace(r.FormValue("user_id")), r.FormValue("password"), r.FormValue("revoke_personal_tokens") == "1"); err != nil {
 		s.renderAdminDashboard(w, r, identity, newEmptyRouteFormData(), "", err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -3679,7 +3679,11 @@ const adminDashboardTemplate = `
                     </div>
                     <label class="confirm-check">
                       <input type="checkbox" name="confirm_password_reset" value="1" required>
-                      <span>Ich will das Passwort von <strong>{{.Email}}</strong> &uuml;berschreiben. Das alte Passwort gilt danach nicht mehr.</span>
+                      <span>Ich will das Passwort von <strong>{{.Email}}</strong> &uuml;berschreiben. Das alte Passwort gilt danach nicht mehr. Browser-Sitzungen und OAuth-Clients des Nutzers werden abgemeldet.</span>
+                    </label>
+                    <label class="confirm-check">
+                      <input type="checkbox" name="revoke_personal_tokens" value="1" checked>
+                      <span>Auch alle Bearer Tokens des Nutzers widerrufen</span>
                     </label>
                     <button type="submit" class="btn btn-sm" style="margin-top:.6rem;">Passwort setzen</button>
                   </form>

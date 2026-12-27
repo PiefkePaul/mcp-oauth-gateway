@@ -85,6 +85,10 @@ type Config struct {
 	// is then valid on every route. Off, each OAuth token is bound to the
 	// one MCP resource it was requested for (RFC 8707).
 	AllowUnboundTokens bool
+	// RequireBoundPersonalTokens refuses personal tokens that carry no route
+	// list. Off, such tokens from before route-bound personal tokens stay
+	// valid on every route. New tokens always carry a route list.
+	RequireBoundPersonalTokens bool
 	// LazyClientRegistration controls whether an unknown client_id in an
 	// authorization request is registered on the fly: "off", "allowlist"
 	// (only for redirect URIs under AllowedRedirectOrigins, the default) or
@@ -321,15 +325,18 @@ type refreshTokenRecord struct {
 }
 
 type personalTokenRecord struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	TokenHash  string `json:"token_hash"`
-	UserID     string `json:"user_id"`
-	Scope      string `json:"scope"`
-	Resource   string `json:"resource,omitempty"`
-	CreatedAt  int64  `json:"created_at"`
-	ExpiresAt  int64  `json:"expires_at,omitempty"`
-	LastUsedAt int64  `json:"last_used_at,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	TokenHash string `json:"token_hash"`
+	UserID    string `json:"user_id"`
+	Scope     string `json:"scope"`
+	Resource  string `json:"resource,omitempty"`
+	// Resources are the MCP servers the token may be used on. A token
+	// without them dates from before route-bound personal tokens.
+	Resources  []string `json:"resources,omitempty"`
+	CreatedAt  int64    `json:"created_at"`
+	ExpiresAt  int64    `json:"expires_at,omitempty"`
+	LastUsedAt int64    `json:"last_used_at,omitempty"`
 }
 
 type routeSecretRecord struct {
@@ -825,7 +832,7 @@ func (m *Manager) HandleAccountPassword(w http.ResponseWriter, r *http.Request) 
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		keepSession = cookie.Value
 	}
-	if err := m.changeUserPassword(identity.UserID, r.FormValue("current_password"), newPassword, keepSession); err != nil {
+	if err := m.changeUserPassword(identity.UserID, r.FormValue("current_password"), newPassword, keepSession, r.FormValue("revoke_personal_tokens") == "1"); err != nil {
 		m.renderAccount(w, r, identity, "", err.Error())
 		return
 	}
@@ -889,12 +896,61 @@ func (m *Manager) HandleAccountTokenCreate(w http.ResponseWriter, r *http.Reques
 		}
 		days = parsedDays
 	}
-	rawToken, _, err := m.CreatePersonalAccessToken(identity.UserID, r.FormValue("name"), time.Duration(days)*24*time.Hour)
+	resources, err := m.personalTokenResourcesFromForm(identity, r.Form["resources"])
+	if err != nil {
+		m.renderAccount(w, r, identity, "", err.Error(), "")
+		return
+	}
+	rawToken, _, err := m.CreatePersonalAccessToken(identity.UserID, r.FormValue("name"), time.Duration(days)*24*time.Hour, resources...)
 	if err != nil {
 		m.renderAccount(w, r, identity, "", err.Error(), "")
 		return
 	}
 	m.renderAccount(w, r, identity, "Bearer token created. Copy it now; it will not be shown again.", "", rawToken)
+}
+
+// personalTokenResourcesFromForm checks the routes ticked in the token form.
+// At least one is required, and each must be an MCP server the user may use
+// right now.
+func (m *Manager) personalTokenResourcesFromForm(identity *Identity, chosen []string) ([]string, error) {
+	allowed := make(map[string]string)
+	for _, option := range m.accountResourceOptions(identity) {
+		allowed[normalizeResource(option.URL)] = option.URL
+	}
+	seen := make(map[string]struct{}, len(chosen))
+	resources := make([]string, 0, len(chosen))
+	for _, raw := range chosen {
+		key := normalizeResource(raw)
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		resource, ok := allowed[key]
+		if !ok {
+			return nil, fmt.Errorf("Bearer Token nicht erstellt: Eine gewaehlte Route gibt es nicht oder du darfst sie nicht nutzen.")
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		resources = append(resources, resource)
+	}
+	if len(resources) == 0 {
+		return nil, fmt.Errorf("Bearer Token nicht erstellt: Bitte mindestens eine Route auswaehlen.")
+	}
+	return resources, nil
+}
+
+// accountResourceOptions returns the MCP servers identity may use, for the
+// route choice of a personal token.
+func (m *Manager) accountResourceOptions(identity *Identity) []ResourceOption {
+	m.mu.Lock()
+	lister := m.resourceLister
+	m.mu.Unlock()
+	if lister == nil {
+		return nil
+	}
+	// Called without the lock: the lister reads through the manager.
+	return lister(identity)
 }
 
 func (m *Manager) HandleAccountTokenDelete(w http.ResponseWriter, r *http.Request) {
@@ -945,6 +1001,8 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 		"GroupNames":     identity.GroupNames,
 		"Devices":        m.ListUserDevices(identity.UserID),
 		"PersonalTokens": m.ListUserPersonalAccessTokens(identity.UserID),
+		"TokenRoutes":    m.accountResourceOptions(identity),
+		"UnboundRefused": m.cfg.RequireBoundPersonalTokens,
 		"Notice":         notice,
 		"Error":          errText,
 		"NewBearerToken": token,
@@ -995,7 +1053,7 @@ func (m *Manager) ValidateAccessToken(token, resource string) (*Identity, error)
 			_ = m.saveLocked()
 			return nil, ErrTokenExpired
 		}
-		if !m.tokenValidForResource(personalToken.Resource, resource, true) {
+		if !m.personalTokenValidForResource(personalToken, resource) {
 			return nil, ErrInvalidToken
 		}
 		user, ok := m.data.Users[personalToken.UserID]
@@ -1067,6 +1125,27 @@ func (m *Manager) tokenValidForResource(tokenResource, requested string, persona
 		return personal || m.cfg.AllowUnboundTokens
 	}
 	return false
+}
+
+// personalTokenValidForResource reports whether a personal token may be used
+// on requested. A token with a route list is good on exactly those MCP
+// servers and nowhere else, also not for the gateway as a whole. A token
+// without one is an old gateway-wide token: it stays valid everywhere until
+// RequireBoundPersonalTokens is switched on.
+func (m *Manager) personalTokenValidForResource(record *personalTokenRecord, requested string) bool {
+	if len(record.Resources) > 0 {
+		want := normalizeResource(requested)
+		for _, resource := range record.Resources {
+			if normalizeResource(resource) == want {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.TrimSpace(record.Resource) != "" && !m.isGatewayWideResource(record.Resource) {
+		return normalizeResource(record.Resource) == normalizeResource(requested)
+	}
+	return !m.cfg.RequireBoundPersonalTokens
 }
 
 func (m *Manager) isGatewayWideResource(resource string) bool {
@@ -2311,7 +2390,10 @@ func dummyPasswordHash() []byte {
 // changeUserPassword sets a new password and signs the user out everywhere
 // except the browser session keepSession, so a stolen session does not
 // survive the password change.
-func (m *Manager) changeUserPassword(userID, currentPassword, newPassword, keepSession string) error {
+// changeUserPassword sets a new password, ends every other browser session
+// and every OAuth login of the user, and with revokePersonalTokens also the
+// personal tokens.
+func (m *Manager) changeUserPassword(userID, currentPassword, newPassword, keepSession string, revokePersonalTokens bool) error {
 	if strings.TrimSpace(currentPassword) == "" {
 		return fmt.Errorf("current password is required")
 	}
@@ -2339,7 +2421,38 @@ func (m *Manager) changeUserPassword(userID, currentPassword, newPassword, keepS
 	user.PasswordHash = string(hash)
 	user.UpdatedAt = now.Unix()
 	m.deleteUserSessionsLocked(userID, keepSession)
-	return m.saveLocked()
+	m.revokeUserCredentialsLocked(userID, revokePersonalTokens)
+	return m.saveAndNotifyLocked()
+}
+
+// revokeUserCredentialsLocked ends every OAuth login of a user (codes, access
+// and refresh tokens) and, with personalTokens, the personal tokens too. A
+// new password must not leave credentials alive that were obtained with the
+// old one.
+func (m *Manager) revokeUserCredentialsLocked(userID string, personalTokens bool) {
+	for code, record := range m.data.AuthCodes {
+		if record.UserID == userID {
+			delete(m.data.AuthCodes, code)
+		}
+	}
+	for token, record := range m.data.AccessTokens {
+		if record.UserID == userID {
+			delete(m.data.AccessTokens, token)
+		}
+	}
+	for token, record := range m.data.RefreshTokens {
+		if record.UserID == userID {
+			delete(m.data.RefreshTokens, token)
+		}
+	}
+	if !personalTokens {
+		return
+	}
+	for id, record := range m.data.PersonalTokens {
+		if record.UserID == userID {
+			delete(m.data.PersonalTokens, id)
+		}
+	}
 }
 
 func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
@@ -3229,7 +3342,18 @@ const accountTemplate = `
     <input id="expires_days" name="expires_days" type="number" min="1" max="3650" value="180">
   </div>
   <div class="full">
-    <button type="submit" class="btn btn-sm">Bearer Token erstellen</button>
+    <div class="fieldset-title">Gilt f&uuml;r diese Routen</div>
+    {{if .TokenRoutes}}
+      <p class="hint">Mindestens eine ausw&auml;hlen. Der Token funktioniert nur auf den gew&auml;hlten Routen.</p>
+      {{range .TokenRoutes}}
+        <label class="checkbox-row"><input type="checkbox" name="resources" value="{{.URL}}"><span>{{.Name}} <span class="mono row-sub">{{.URL}}</span></span></label>
+      {{end}}
+    {{else}}
+      <p class="hint">Dein Account darf derzeit keine Route nutzen. Ohne Route l&auml;sst sich kein Token erstellen.</p>
+    {{end}}
+  </div>
+  <div class="full">
+    <button type="submit" class="btn btn-sm"{{if not .TokenRoutes}} disabled{{end}}>Bearer Token erstellen</button>
   </div>
 </form>
 {{if .PersonalTokens}}
@@ -3240,7 +3364,15 @@ const accountTemplate = `
           <tr>
             <td>
               <div class="row-title">{{.Name}}</div>
-              <div class="row-sub mono">Scope: {{.Scope}} &middot; Resource: {{if .Resource}}{{.Resource}}{{else}}gatewayweit{{end}}</div>
+              {{if .Resources}}
+                {{range .Resources}}<div class="row-sub mono" style="word-break:break-all;">{{.}}</div>{{end}}
+              {{else if .Resource}}
+                <div class="row-sub mono" style="word-break:break-all;">{{.Resource}}</div>
+              {{else if $.UnboundRefused}}
+                <div class="row-sub"><span class="pill pill-danger">ohne Routen, wird abgelehnt</span> Bitte widerrufen und neu erstellen.</div>
+              {{else}}
+                <div class="row-sub"><span class="pill pill-warning">alle Routen (alter Token)</span> Bitte durch einen Token mit Routenauswahl ersetzen.</div>
+              {{end}}
               <div class="row-sub">Erstellt: {{.CreatedAt.Format "2006-01-02 15:04"}} &middot; G&uuml;ltig bis: {{if .ExpiresAt.IsZero}}ohne Ablauf{{else}}{{.ExpiresAt.Format "2006-01-02 15:04"}}{{end}} &middot; Zuletzt: {{if .LastUsedAt.IsZero}}noch nie{{else}}{{.LastUsedAt.Format "2006-01-02 15:04"}}{{end}}</div>
             </td>
             <td style="text-align:right; white-space:nowrap;">
@@ -3267,7 +3399,7 @@ const accountTemplate = `
 
 <details>
   <summary>Passwort &auml;ndern</summary>
-  <p class="hint" style="margin-top:.6rem;">Eine Passwort&auml;nderung meldet alle anderen Browser-Sitzungen ab. Verbundene Ger&auml;te und Bearer Tokens bleiben g&uuml;ltig. Wenn du das Passwort wegen eines Verdachts &auml;nderst, widerrufe sie oben einzeln.</p>
+  <p class="hint" style="margin-top:.6rem;">Eine Passwort&auml;nderung meldet alle anderen Browser-Sitzungen ab und widerruft alle verbundenen OAuth-Clients. Sie m&uuml;ssen danach neu autorisiert werden.</p>
   <form method="post" action="/account/password" class="stack-sm" style="margin-top:.8rem;">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <div class="field" style="margin-top:0;">
@@ -3282,6 +3414,7 @@ const accountTemplate = `
       <label for="confirm_password">Neues Passwort best&auml;tigen</label>
       <input id="confirm_password" name="confirm_password" type="password" minlength="10" required autocomplete="new-password">
     </div>
+    <label class="checkbox-row"><input type="checkbox" name="revoke_personal_tokens" value="1" checked><span>Auch alle Bearer Tokens widerrufen (empfohlen, wenn das alte Passwort bekannt geworden sein k&ouml;nnte)</span></label>
     <button type="submit" class="btn btn-sm" style="width:fit-content;">Passwort speichern</button>
   </form>
 </details>

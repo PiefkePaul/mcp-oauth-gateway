@@ -182,7 +182,7 @@ func TestPasswordChangeEndsOtherSessions(t *testing.T) {
 	manager.mu.Lock()
 	userID := manager.data.EmailIndex["admin@example.com"]
 	manager.mu.Unlock()
-	if err := manager.changeUserPassword(userID, "super-secret-password", "fresh-secret-password", current.Value); err != nil {
+	if err := manager.changeUserPassword(userID, "super-secret-password", "fresh-secret-password", current.Value, false); err != nil {
 		t.Fatalf("change password: %v", err)
 	}
 
@@ -199,7 +199,7 @@ func TestPasswordChangeEndsOtherSessions(t *testing.T) {
 		t.Fatalf("other sessions must end when the password changes")
 	}
 
-	if err := manager.SetUserPassword(userID, "another-secret-password"); err != nil {
+	if err := manager.SetUserPassword(userID, "another-secret-password", false); err != nil {
 		t.Fatalf("admin reset: %v", err)
 	}
 	if err := identityFor(current); err == nil {

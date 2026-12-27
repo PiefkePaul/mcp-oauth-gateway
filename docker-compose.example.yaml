@@ -43,6 +43,8 @@ services:
       MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS: ""
       MCP_GATEWAY_LAZY_CLIENT_REGISTRATION: "allowlist"
       MCP_GATEWAY_ALLOW_UNBOUND_TOKENS: "false"
+      # Alte persoenliche Tokens ohne Routenliste: nach dem Ersetzen auf "false" stellen.
+      MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS: "true"
       # Reverse proxies whose X-Forwarded-For is trusted for login throttling.
       # Empty means loopback and private networks. Behind Cloudflare also set
       # MCP_GATEWAY_CLIENT_IP_HEADER to "CF-Connecting-IP".

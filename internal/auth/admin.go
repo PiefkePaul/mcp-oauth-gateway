@@ -45,10 +45,13 @@ type UserDevice struct {
 }
 
 type PersonalAccessToken struct {
-	ID         string
-	Name       string
-	Scope      string
-	Resource   string
+	ID       string
+	Name     string
+	Scope    string
+	Resource string
+	// Resources are the MCP servers the token is limited to. Empty for a
+	// token from before route-bound personal tokens.
+	Resources  []string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	LastUsedAt time.Time
@@ -549,7 +552,9 @@ func (m *Manager) SetUserGroups(userID string, groupIDs []string) error {
 	return m.saveAndNotifyLocked()
 }
 
-func (m *Manager) SetUserPassword(userID, password string) error {
+// SetUserPassword is the admin reset. It signs the user out everywhere and
+// ends the OAuth logins; with revokePersonalTokens the personal tokens too.
+func (m *Manager) SetUserPassword(userID, password string, revokePersonalTokens bool) error {
 	if len(password) < 10 {
 		return fmt.Errorf("password must be at least 10 characters long")
 	}
@@ -574,7 +579,8 @@ func (m *Manager) SetUserPassword(userID, password string) error {
 	// An admin reset usually means the old password leaked or was lost:
 	// sign the user out of every browser session.
 	m.deleteUserSessionsLocked(userID, "")
-	return m.saveLocked()
+	m.revokeUserCredentialsLocked(userID, revokePersonalTokens)
+	return m.saveAndNotifyLocked()
 }
 
 func (m *Manager) SetUserAdmin(userID string, isAdmin bool) error {
@@ -693,7 +699,11 @@ func (m *Manager) RevokeUserDevice(userID, deviceID string) error {
 	return m.saveAndNotifyLocked()
 }
 
-func (m *Manager) CreatePersonalAccessToken(userID, name string, ttl time.Duration) (string, PersonalAccessToken, error) {
+// CreatePersonalAccessToken creates a personal token for the given MCP
+// servers. The account page always passes at least one. Without any the
+// token is a gateway-wide one as before route-bound personal tokens; it is
+// refused once RequireBoundPersonalTokens is on.
+func (m *Manager) CreatePersonalAccessToken(userID, name string, ttl time.Duration, resources ...string) (string, PersonalAccessToken, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "OpenAPI Bearer Token"
@@ -710,6 +720,7 @@ func (m *Manager) CreatePersonalAccessToken(userID, name string, ttl time.Durati
 		TokenHash: hashPersonalAccessToken(rawToken),
 		UserID:    userID,
 		Scope:     "mcp",
+		Resources: slices.Clone(resources),
 		CreatedAt: now.Unix(),
 	}
 	if ttl > 0 {
@@ -852,6 +863,7 @@ func personalTokenSummary(record *personalTokenRecord) PersonalAccessToken {
 		Name:      record.Name,
 		Scope:     record.Scope,
 		Resource:  record.Resource,
+		Resources: slices.Clone(record.Resources),
 		CreatedAt: time.Unix(record.CreatedAt, 0),
 	}
 	if record.ExpiresAt > 0 {

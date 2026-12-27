@@ -86,6 +86,11 @@ type AuthConfig struct {
 	// AllowUnboundTokens lets OAuth tokens be valid on every route again
 	// instead of only on the MCP server they were issued for.
 	AllowUnboundTokens bool
+	// AllowUnboundPersonalTokens keeps personal tokens that were created
+	// without a route list valid on every route. It exists for the move to
+	// route-bound personal tokens and is meant to be switched off once the
+	// old tokens are replaced.
+	AllowUnboundPersonalTokens bool
 	// LazyClientRegistration is "off", "allowlist" or "open"; see the auth
 	// package.
 	LazyClientRegistration string
@@ -417,15 +422,16 @@ func Load() (*Config, error) {
 		AllowedEmails:       parseCSVEnv("MCP_GATEWAY_ALLOWED_EMAILS"),
 		AllowedEmailDomains: parseCSVEnv("MCP_GATEWAY_ALLOWED_EMAIL_DOMAINS"),
 		Auth: AuthConfig{
-			StorePath:              getEnvOrDefault("MCP_GATEWAY_AUTH_STORE_PATH", defaultAuthStorePath),
-			AccessTokenTTL:         getDurationEnv("MCP_GATEWAY_ACCESS_TOKEN_TTL", defaultAccessTokenTTL),
-			RefreshTokenTTL:        getDurationEnv("MCP_GATEWAY_REFRESH_TOKEN_TTL", defaultRefreshTokenTTL),
-			RefreshTokenReuseGrace: getDurationEnv("MCP_GATEWAY_REFRESH_TOKEN_REUSE_GRACE", defaultRefreshReuseGrace),
-			AuthorizationCodeTTL:   getDurationEnv("MCP_GATEWAY_AUTHORIZATION_CODE_TTL", defaultAuthorizationTTL),
-			SessionTTL:             getDurationEnv("MCP_GATEWAY_SESSION_TTL", defaultSessionTTL),
-			AllowedRedirectOrigins: parseCSVEnv("MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS"),
-			AllowUnboundTokens:     getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_TOKENS", false),
-			LazyClientRegistration: getEnvOrDefault("MCP_GATEWAY_LAZY_CLIENT_REGISTRATION", "allowlist"),
+			StorePath:                  getEnvOrDefault("MCP_GATEWAY_AUTH_STORE_PATH", defaultAuthStorePath),
+			AccessTokenTTL:             getDurationEnv("MCP_GATEWAY_ACCESS_TOKEN_TTL", defaultAccessTokenTTL),
+			RefreshTokenTTL:            getDurationEnv("MCP_GATEWAY_REFRESH_TOKEN_TTL", defaultRefreshTokenTTL),
+			RefreshTokenReuseGrace:     getDurationEnv("MCP_GATEWAY_REFRESH_TOKEN_REUSE_GRACE", defaultRefreshReuseGrace),
+			AuthorizationCodeTTL:       getDurationEnv("MCP_GATEWAY_AUTHORIZATION_CODE_TTL", defaultAuthorizationTTL),
+			SessionTTL:                 getDurationEnv("MCP_GATEWAY_SESSION_TTL", defaultSessionTTL),
+			AllowedRedirectOrigins:     parseCSVEnv("MCP_GATEWAY_ALLOWED_REDIRECT_ORIGINS"),
+			AllowUnboundTokens:         getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_TOKENS", false),
+			AllowUnboundPersonalTokens: getBoolEnv("MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS", true),
+			LazyClientRegistration:     getEnvOrDefault("MCP_GATEWAY_LAZY_CLIENT_REGISTRATION", "allowlist"),
 		},
 		DockerManagement: DockerManagementConfig{
 			Enabled:         getBoolEnv("MCP_GATEWAY_DOCKER_MANAGEMENT_ENABLED", false),
