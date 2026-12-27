@@ -167,7 +167,7 @@ func renderPublicHTML(w http.ResponseWriter, status int, tmpl string, data any) 
 	w.Header().Set("Cache-Control", webui.HTMLCacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	w.WriteHeader(status)
 	_ = t.Execute(w, data)
 }
@@ -179,7 +179,7 @@ const publicLayoutTemplate = `
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}}</title>
-  ` + webui.GoogleFonts + `
+  ` + webui.FontFaces + `
   ` + webui.Style + `
 </head>
 <body>

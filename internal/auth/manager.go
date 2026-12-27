@@ -3310,7 +3310,7 @@ func renderHTMLStatus(w http.ResponseWriter, status int, tmpl string, data map[s
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	policy := "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; img-src 'self' data:; frame-ancestors 'none'"
+	policy := "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; form-action 'self'; base-uri 'none'; img-src 'self' data:; frame-ancestors 'none'"
 	if enabled, _ := data["PasskeyScript"].(bool); enabled {
 		// Passkey pages load one script file from the gateway and talk to
 		// the gateway from it. Inline scripts stay forbidden.
@@ -3360,7 +3360,7 @@ const layoutTemplate = `
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}}</title>
-  ` + webui.GoogleFonts + `
+  ` + webui.FontFaces + `
   ` + webui.Style + `
 </head>
 <body>
