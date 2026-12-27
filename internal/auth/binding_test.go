@@ -394,8 +394,8 @@ func TestUnboundRefreshTokensAndCodesAreRefused(t *testing.T) {
 			t.Fatalf("%s: unbound refresh token must be refused with invalid_grant, got %v", name, err)
 		}
 		manager.mu.Lock()
-		_, refreshLeft := manager.data.RefreshTokens[tokens.RefreshToken]
-		_, accessLeft := manager.data.AccessTokens[tokens.AccessToken]
+		_, refreshLeft := manager.data.RefreshTokens[tokenKey(tokens.RefreshToken)]
+		_, accessLeft := manager.data.AccessTokens[tokenKey(tokens.AccessToken)]
 		manager.mu.Unlock()
 		if refreshLeft || accessLeft {
 			t.Fatalf("%s: the unbound login must be removed (refresh left %v, access left %v)", name, refreshLeft, accessLeft)

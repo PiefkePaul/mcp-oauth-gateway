@@ -13,7 +13,7 @@ func slSession(t *testing.T, manager *Manager, token string) *sessionRecord {
 	t.Helper()
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	session, ok := manager.data.Sessions[token]
+	session, ok := manager.data.Sessions[tokenKey(token)]
 	if !ok {
 		t.Fatalf("no such session")
 	}
@@ -69,7 +69,7 @@ func TestLoginEndsTheSessionOfAnOldCookieName(t *testing.T) {
 	manager := newTestManager(t, sfEmail, sfPassword)
 	userID := sfUser(t, manager, sfEmail).ID
 	manager.mu.Lock()
-	manager.data.Sessions["old-token"] = &sessionRecord{Token: "old-token", UserID: userID, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	manager.data.Sessions[tokenKey("old-token")] = &sessionRecord{UserID: userID, ExpiresAt: time.Now().Add(time.Hour).Unix()}
 	manager.mu.Unlock()
 	old := &http.Cookie{Name: sessionCookieName, Value: "old-token"}
 
@@ -89,7 +89,7 @@ func TestLoginEndsTheSessionOfAnOldCookieName(t *testing.T) {
 		t.Fatalf("the login must remove the cookie with the old name")
 	}
 	manager.mu.Lock()
-	_, still := manager.data.Sessions["old-token"]
+	_, still := manager.data.Sessions[tokenKey("old-token")]
 	manager.mu.Unlock()
 	if still {
 		t.Fatalf("the session of the old cookie must end")
@@ -135,7 +135,7 @@ func TestAdminSessionsAreShorter(t *testing.T) {
 		t.Fatalf("an eight day old session must end once the account is admin")
 	}
 	manager.mu.Lock()
-	_, still := manager.data.Sessions[member.Value]
+	_, still := manager.data.Sessions[tokenKey(member.Value)]
 	manager.mu.Unlock()
 	if still {
 		t.Fatalf("the ended session must leave the store")
@@ -152,7 +152,7 @@ func TestAdminSessionLifetimeForSessionsWithoutAStartTime(t *testing.T) {
 	// days left is ten days old.
 	put := func(token string, left time.Duration) *http.Cookie {
 		manager.mu.Lock()
-		manager.data.Sessions[token] = &sessionRecord{Token: token, UserID: userID, ExpiresAt: time.Now().Add(left).Unix()}
+		manager.data.Sessions[tokenKey(token)] = &sessionRecord{UserID: userID, ExpiresAt: time.Now().Add(left).Unix()}
 		manager.mu.Unlock()
 		return &http.Cookie{Name: testSessionCookie, Value: token}
 	}

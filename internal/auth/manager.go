@@ -279,7 +279,9 @@ type groupRecord struct {
 }
 
 type sessionRecord struct {
-	Token     string `json:"token"`
+	// Token is only read from stores written before tokens were kept as
+	// hashes; load moves such entries to their hash and empties it.
+	Token     string `json:"token,omitempty"`
 	UserID    string `json:"user_id"`
 	ExpiresAt int64  `json:"expires_at"`
 	// CreatedAt is when the session started. Sessions from before this
@@ -333,7 +335,8 @@ type clientMetadataRequest struct {
 }
 
 type authCodeRecord struct {
-	Code                string `json:"code"`
+	// Code: see sessionRecord.Token.
+	Code                string `json:"code,omitempty"`
 	ClientID            string `json:"client_id"`
 	UserID              string `json:"user_id"`
 	RedirectURI         string `json:"redirect_uri"`
@@ -350,7 +353,8 @@ type authCodeRecord struct {
 }
 
 type accessTokenRecord struct {
-	Token     string `json:"token"`
+	// Token: see sessionRecord.Token.
+	Token     string `json:"token,omitempty"`
 	ClientID  string `json:"client_id"`
 	GrantID   string `json:"grant_id,omitempty"`
 	UserID    string `json:"user_id"`
@@ -361,7 +365,8 @@ type accessTokenRecord struct {
 }
 
 type refreshTokenRecord struct {
-	Token     string `json:"token"`
+	// Token: see sessionRecord.Token.
+	Token     string `json:"token,omitempty"`
 	ClientID  string `json:"client_id"`
 	GrantID   string `json:"grant_id,omitempty"`
 	UserID    string `json:"user_id"`
@@ -1076,10 +1081,10 @@ func (m *Manager) ValidateAccessToken(token, resource string) (*Identity, error)
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	record, ok := m.data.AccessTokens[token]
+	record, ok := m.data.AccessTokens[tokenKey(token)]
 	if ok {
 		if record.ExpiresAt <= now.Unix() {
-			delete(m.data.AccessTokens, token)
+			delete(m.data.AccessTokens, tokenKey(token))
 			_ = m.saveLocked()
 			return nil, ErrTokenExpired
 		}
@@ -1293,6 +1298,10 @@ func (m *Manager) load() error {
 			client.UpdatedAt = client.CreatedAt
 			storeChanged = true
 		}
+	}
+
+	if hashStoredTokens(&data) {
+		storeChanged = true
 	}
 
 	m.data = &data
@@ -2017,8 +2026,8 @@ func (m *Manager) registerLazyAuthorizeClient(params *authorizeParams, persist b
 
 func (m *Manager) createAuthorizationCode(userID string, params *authorizeParams) (string, error) {
 	now := time.Now()
+	code := randomToken(32)
 	record := &authCodeRecord{
-		Code:                randomToken(32),
 		ClientID:            params.ClientID,
 		UserID:              userID,
 		RedirectURI:         params.RedirectURI,
@@ -2032,8 +2041,8 @@ func (m *Manager) createAuthorizationCode(userID string, params *authorizeParams
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
-	m.data.AuthCodes[record.Code] = record
-	return record.Code, m.saveLocked()
+	m.data.AuthCodes[tokenKey(code)] = record
+	return code, m.saveLocked()
 }
 
 func (m *Manager) handleAuthorizationCodeExchange(w http.ResponseWriter, r *http.Request) {
@@ -2094,12 +2103,13 @@ func (m *Manager) exchangeAuthorizationCode(clientID, clientSecret, clientAuthMe
 	if !slices.Contains(client.GrantTypes, "authorization_code") {
 		return nil, ErrInvalidGrant
 	}
-	record, ok := m.data.AuthCodes[code]
+	codeKey := tokenKey(code)
+	record, ok := m.data.AuthCodes[codeKey]
 	if !ok {
 		return nil, ErrInvalidGrant
 	}
 	if record.ExpiresAt <= now.Unix() {
-		delete(m.data.AuthCodes, code)
+		delete(m.data.AuthCodes, codeKey)
 		_ = m.saveLocked()
 		return nil, ErrTokenExpired
 	}
@@ -2109,7 +2119,7 @@ func (m *Manager) exchangeAuthorizationCode(clientID, clientSecret, clientAuthMe
 	if m.unboundGrantRefused(record.Resource) {
 		// Issued before tokens were bound to one MCP server. Its tokens would
 		// be refused on every route, so the client signs in again instead.
-		delete(m.data.AuthCodes, code)
+		delete(m.data.AuthCodes, codeKey)
 		_ = m.saveLocked()
 		return nil, ErrInvalidGrant
 	}
@@ -2126,7 +2136,7 @@ func (m *Manager) exchangeAuthorizationCode(clientID, clientSecret, clientAuthMe
 		// purpose: someone who only holds a used code, without the client and
 		// the verifier it belongs to, must not be able to end the login.
 		revoked := m.revokeGrantLocked(record.UserID, record.ClientID, record.GrantID, record.Resource)
-		delete(m.data.AuthCodes, code)
+		delete(m.data.AuthCodes, codeKey)
 		log.Printf("oauth authorization code replayed client_id=%s user_id=%s revoked_tokens=%d", record.ClientID, record.UserID, revoked)
 		_ = m.saveAndNotifyLocked()
 		return nil, ErrInvalidGrant
@@ -2192,7 +2202,8 @@ func (m *Manager) refreshToken(clientID, clientSecret, clientAuthMethod, refresh
 	if !slices.Contains(client.GrantTypes, "refresh_token") {
 		return nil, ErrInvalidGrant
 	}
-	record, ok := m.data.RefreshTokens[refreshToken]
+	refreshKey := tokenKey(refreshToken)
+	record, ok := m.data.RefreshTokens[refreshKey]
 	if !ok {
 		return nil, ErrInvalidGrant
 	}
@@ -2209,7 +2220,7 @@ func (m *Manager) refreshToken(clientID, clientSecret, clientAuthMethod, refresh
 		return nil, ErrInvalidGrant
 	}
 	if record.ExpiresAt <= now.Unix() {
-		delete(m.data.RefreshTokens, refreshToken)
+		delete(m.data.RefreshTokens, refreshKey)
 		_ = m.saveLocked()
 		return nil, ErrTokenExpired
 	}
@@ -2284,8 +2295,7 @@ func (m *Manager) issueTokenSetLocked(now time.Time, userID, clientID, grantID, 
 	accessToken := randomToken(32)
 	refreshToken := ""
 
-	m.data.AccessTokens[accessToken] = &accessTokenRecord{
-		Token:     accessToken,
+	m.data.AccessTokens[tokenKey(accessToken)] = &accessTokenRecord{
 		ClientID:  clientID,
 		GrantID:   grantID,
 		UserID:    userID,
@@ -2297,8 +2307,7 @@ func (m *Manager) issueTokenSetLocked(now time.Time, userID, clientID, grantID, 
 
 	if client, ok := m.data.Clients[clientID]; !ok || slices.Contains(client.GrantTypes, "refresh_token") {
 		refreshToken = randomToken(48)
-		m.data.RefreshTokens[refreshToken] = &refreshTokenRecord{
-			Token:     refreshToken,
+		m.data.RefreshTokens[tokenKey(refreshToken)] = &refreshTokenRecord{
 			ClientID:  clientID,
 			GrantID:   grantID,
 			UserID:    userID,
@@ -2518,9 +2527,13 @@ func (m *Manager) revokeUserCredentialsLocked(userID string, personalTokens bool
 // and a factor setup that is not confirmed yet, end with them: they were
 // started with credentials that the caller is just replacing or revoking.
 func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
-	for token, session := range m.data.Sessions {
-		if session.UserID == userID && token != keepSession {
-			delete(m.data.Sessions, token)
+	keepKey := ""
+	if keepSession != "" {
+		keepKey = tokenKey(keepSession)
+	}
+	for key, session := range m.data.Sessions {
+		if session.UserID == userID && key != keepKey {
+			delete(m.data.Sessions, key)
 		}
 	}
 	for token, pending := range m.pendingLogins {
@@ -2540,8 +2553,8 @@ func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, userID st
 // the second-factor check; the zero time means it did not.
 func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Request, userID string, secondFactorAt time.Time) error {
 	now := time.Now()
+	token := randomToken(32)
 	session := &sessionRecord{
-		Token:     randomToken(32),
 		UserID:    userID,
 		CreatedAt: now.Unix(),
 	}
@@ -2556,7 +2569,7 @@ func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Re
 		ttl = m.adminSessionTTL()
 	}
 	session.ExpiresAt = now.Add(ttl).Unix()
-	m.data.Sessions[session.Token] = session
+	m.data.Sessions[tokenKey(token)] = session
 	err := m.saveLocked()
 	m.mu.Unlock()
 	if err != nil {
@@ -2566,7 +2579,7 @@ func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Re
 	m.dropLegacySessionCookie(w, r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     m.sessionCookieNameFor(r),
-		Value:    session.Token,
+		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   m.cookieSecure(r),
@@ -2646,7 +2659,7 @@ func (m *Manager) dropLegacySessionCookie(w http.ResponseWriter, r *http.Request
 func (m *Manager) deleteSession(token string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.data.Sessions, token)
+	delete(m.data.Sessions, tokenKey(token))
 	return m.saveLocked()
 }
 
@@ -2656,17 +2669,18 @@ func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
 		return nil, ErrNotAuthenticated
 	}
 
+	key := tokenKey(token)
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	session, ok := m.data.Sessions[token]
+	session, ok := m.data.Sessions[key]
 	if !ok {
 		return nil, ErrNotAuthenticated
 	}
 	if session.ExpiresAt <= now.Unix() {
-		delete(m.data.Sessions, token)
+		delete(m.data.Sessions, key)
 		_ = m.saveLocked()
 		return nil, ErrNotAuthenticated
 	}
@@ -2677,7 +2691,7 @@ func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
 	// An admin's session ends after the shorter admin lifetime, also when
 	// the account became admin after the session started.
 	if user.IsAdmin && !now.Before(m.sessionStart(session).Add(m.adminSessionTTL())) {
-		delete(m.data.Sessions, token)
+		delete(m.data.Sessions, key)
 		_ = m.saveLocked()
 		return nil, ErrNotAuthenticated
 	}

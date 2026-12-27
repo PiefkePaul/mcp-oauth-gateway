@@ -761,7 +761,7 @@ func (m *Manager) sessionSecondFactorFreshLocked(r *http.Request, now time.Time)
 // sessionSecondFactorWithinLocked reports whether the request's session
 // passed a second-factor check no longer than maxAge ago.
 func (m *Manager) sessionSecondFactorWithinLocked(r *http.Request, now time.Time, maxAge time.Duration) bool {
-	session, ok := m.data.Sessions[m.sessionToken(r)]
+	session, ok := m.data.Sessions[tokenKey(m.sessionToken(r))]
 	if !ok || session.SecondFactorAt == 0 {
 		return false
 	}
@@ -771,7 +771,7 @@ func (m *Manager) sessionSecondFactorWithinLocked(r *http.Request, now time.Time
 // markSecondFactorLocked notes a passed second-factor check on the
 // request's session.
 func (m *Manager) markSecondFactorLocked(r *http.Request, now time.Time) {
-	if session, ok := m.data.Sessions[m.sessionToken(r)]; ok {
+	if session, ok := m.data.Sessions[tokenKey(m.sessionToken(r))]; ok {
 		session.SecondFactorAt = now.Unix()
 	}
 }
@@ -1048,7 +1048,7 @@ func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *htt
 	m.deleteUserEnrollmentsLocked(identity.UserID)
 	keepSession := ""
 	if keepSession = m.sessionToken(r); keepSession != "" {
-		if session, ok := m.data.Sessions[keepSession]; ok {
+		if session, ok := m.data.Sessions[tokenKey(keepSession)]; ok {
 			session.SecondFactorAt = now.Unix()
 		}
 	}

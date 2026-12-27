@@ -222,7 +222,7 @@ func TestClientRegistryIsBounded(t *testing.T) {
 	}
 	// One old client is in use and must survive pruning.
 	manager.data.Clients["in-use"] = &clientRecord{ID: "in-use", CreatedAt: old, UpdatedAt: old}
-	manager.data.RefreshTokens["rt"] = &refreshTokenRecord{Token: "rt", ClientID: "in-use", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	manager.data.RefreshTokens[tokenKey("rt")] = &refreshTokenRecord{ClientID: "in-use", ExpiresAt: time.Now().Add(time.Hour).Unix()}
 	manager.mu.Unlock()
 
 	if _, err := manager.registerClient("New", []string{"https://client.example/cb"}, nil, nil, "none"); err != nil {
