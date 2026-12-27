@@ -2354,7 +2354,7 @@ func (m *Manager) ensureBootstrapUser(email, password string) error {
 		}
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), passwordHashCost())
 	if err != nil {
 		return fmt.Errorf("failed to hash bootstrap password: %w", err)
 	}
@@ -2438,7 +2438,7 @@ var (
 // dummyPasswordHash is compared against when the account does not exist.
 func dummyPasswordHash() []byte {
 	dummyPasswordHashOnce.Do(func() {
-		hash, err := bcrypt.GenerateFromPassword([]byte(randomToken(24)), bcrypt.DefaultCost)
+		hash, err := bcrypt.GenerateFromPassword([]byte(randomToken(24)), passwordHashCost())
 		if err != nil {
 			panic(err)
 		}
@@ -2459,7 +2459,7 @@ func (m *Manager) changeUserPassword(userID, currentPassword, newPassword, keepS
 		return fmt.Errorf("new password must be at least 10 characters long")
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), passwordHashCost())
 	if err != nil {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
