@@ -147,9 +147,25 @@ Der zweite Faktor schuetzt die Anmeldung im Browser. Bereits ausgestellte OAuth-
 
 Geraet weg:
 
-1. Wiederherstellungscode im zweiten Schritt eingeben, danach unter `/account/2fa` den Faktor entfernen und neu einrichten. So zieht man auch auf ein neues Handy um.
+1. Mit dem anderen Faktor anmelden, falls App und Passkey eingerichtet sind, oder einen Wiederherstellungscode im zweiten Schritt eingeben. Danach unter `/account/2fa` den verlorenen Faktor entfernen und neu einrichten. So zieht man auch auf ein neues Handy um.
 2. Ohne Codes: ein Admin setzt den Faktor im Dashboard unter "Nutzer", "Passwort und Konto" zurueck. Das meldet den Nutzer ab; ist der Faktor Pflicht, richtet er bei der naechsten Anmeldung einen neuen ein.
 3. Notfall, wenn kein Admin mehr hineinkommt: im Stack `MCP_GATEWAY_BOOTSTRAP_EMAIL` auf eine neue Adresse und `MCP_GATEWAY_BOOTSTRAP_PASSWORD` setzen und den Container neu starten. Das Gateway legt beim Start ein neues Admin-Konto an; damit laesst sich der Faktor des alten Kontos zuruecksetzen. Ist der Faktor fuer Admins Pflicht, richtet das neue Konto bei der ersten Anmeldung selbst einen ein. Wer die Stack-Datei aendern kann, kommt also am zweiten Faktor vorbei; der Zugriff auf Portainer und die NAS ist entsprechend zu schuetzen.
+
+### Zweiter Faktor (Passkey)
+
+Neben oder statt der Authenticator-App kann ein Konto unter `/account/2fa` Passkeys einrichten (WebAuthn). Ein Passkey liegt auf dem Geraet, im Passwortmanager oder auf einem Sicherheitsschluessel und wird dort mit PIN, Fingerabdruck oder Gesicht freigegeben. Er ist ein zweiter Faktor: Er ersetzt den Code aus der App, nicht das Passwort. Eine Anmeldung ganz ohne Passwort gibt es nicht.
+
+- Ein Passkey gilt nur fuer den Hostnamen aus `MCP_GATEWAY_PUBLIC_BASE_URL` und nur ueber HTTPS (oder `localhost`). Der Name kommt immer aus der Konfiguration, nie aus dem `Host`-Header einer Anfrage. Aendert sich der Hostname, gelten die alten Passkeys nicht mehr.
+- Das Gateway verlangt bei jeder Verwendung die Nutzerpruefung am Geraet (`userVerification: required`). Ein Schluessel, der nur angetippt wird, reicht nicht.
+- Einrichten braucht das Passwort und, wenn das Konto schon einen Faktor hat, dessen frische Bestaetigung. Je Konto bis zu 10 Passkeys mit Name, Datum der Einrichtung und der letzten Verwendung; jeder laesst sich einzeln entfernen.
+- Im zweiten Anmeldeschritt stehen beide Wege nebeneinander: Passkey oder Code. Wiederherstellungscodes gelten fuer das Konto, egal welcher Faktor eingerichtet ist. Es gibt sie beim ersten Faktor; kommt ein weiterer dazu, bleiben sie, und sie verschwinden erst mit dem letzten Faktor.
+- Die frische Bestaetigung fuer Passwort, Tokens und Faktoren geht bei Konten mit Passkey ueber den Knopf "Mit Passkey bestaetigen".
+- Ist ein zweiter Faktor Pflicht (`MCP_GATEWAY_REQUIRE_2FA`), darf er bei der Einrichtung in der Anmeldung auch ein Passkey sein. Ein Admin-Reset entfernt App, Passkeys und Codes zusammen.
+- Jede Anfrage an den Passkey (Challenge) gilt 5 Minuten, genau einmal und nur fuer die Anmeldung oder Sitzung, die sie angefordert hat. Laeuft der Zaehler eines Passkeys rueckwaerts, was auf eine Kopie des Schluessels hindeutet, lehnt das Gateway ab.
+- Die Passkey-Seiten laden als einzige ein Skript, `/account/passkey.js` vom Gateway selbst. Nur diese Seiten erlauben per Content-Security-Policy `script-src 'self'`; Inline-Skripte bleiben ueberall verboten.
+- Gespeichert wird im verschluesselten Auth-Store nur der oeffentliche Schluessel samt Zaehler. Der private Schluessel verlaesst das Geraet nie.
+
+Passkeys, die ein Passwortmanager oder ein Geraetekonto synchronisiert, sind so sicher wie dieses Konto. Wer das nicht will, nimmt einen Sicherheitsschluessel.
 
 ### Clients ohne Registrierung
 

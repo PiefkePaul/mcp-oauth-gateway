@@ -240,7 +240,7 @@ func tooManyAttemptsMessage(blocked time.Duration) string {
 // against user and uses it up: a TOTP step is remembered, a recovery code is
 // removed. The caller saves.
 func (m *Manager) verifySecondFactorLocked(user *userRecord, input string, now time.Time) (string, bool) {
-	if user.TOTPSecret == "" {
+	if !user.hasSecondFactor() {
 		return "", false
 	}
 	// While the account is closed after too many wrong codes, a right one
@@ -261,6 +261,9 @@ func (m *Manager) verifySecondFactorLocked(user *userRecord, input string, now t
 func (m *Manager) matchSecondFactorLocked(user *userRecord, input string, now time.Time) (string, bool) {
 	value := normalizeSecondFactorInput(input)
 	if len(value) == totpDigits && isDigits(value) {
+		if user.TOTPSecret == "" {
+			return "", false
+		}
 		step, ok := matchTOTP(user.TOTPSecret, value, now, user.TOTPLastStep)
 		if !ok {
 			return "", false
@@ -285,26 +288,55 @@ func (m *Manager) matchSecondFactorLocked(user *userRecord, input string, now ti
 	return "recovery", true
 }
 
-// enableSecondFactorLocked stores secret as the user's factor, issues fresh
-// recovery codes and returns them for display.
+// enableSecondFactorLocked stores secret as the user's authenticator app.
+// If it is the account's first factor it issues recovery codes and returns
+// them for display; with a passkey already there the existing codes stay.
 func (m *Manager) enableSecondFactorLocked(user *userRecord, secret string, step int64, now time.Time) []string {
-	codes, hashes := newRecoveryCodes()
+	codes := m.issueRecoveryCodesForFirstFactorLocked(user)
 	user.TOTPSecret = secret
 	user.TOTPEnabledAt = now.Unix()
 	user.TOTPLastStep = step
-	user.RecoveryCodeHashes = hashes
 	user.UpdatedAt = now.Unix()
 	return codes
 }
 
-func (m *Manager) clearSecondFactorLocked(user *userRecord, now time.Time) {
+// issueRecoveryCodesForFirstFactorLocked must run before the new factor is
+// stored. It returns nil when the account already has a factor.
+func (m *Manager) issueRecoveryCodesForFirstFactorLocked(user *userRecord) []string {
+	if user.hasSecondFactor() {
+		return nil
+	}
+	codes, hashes := newRecoveryCodes()
+	user.RecoveryCodeHashes = hashes
+	clearSecondFactorFailuresLocked(user)
+	return codes
+}
+
+// removeTOTPLocked removes the authenticator app. Passkeys stay. Without
+// any factor left the recovery codes go too.
+func (m *Manager) removeTOTPLocked(user *userRecord, now time.Time) {
 	user.TOTPSecret = ""
 	user.TOTPEnabledAt = 0
 	user.TOTPLastStep = 0
-	user.RecoveryCodeHashes = nil
-	clearSecondFactorFailuresLocked(user)
 	user.UpdatedAt = now.Unix()
 	m.deleteUserEnrollmentsLocked(user.ID)
+	m.dropRecoveryCodesWithoutFactorLocked(user)
+}
+
+func (m *Manager) dropRecoveryCodesWithoutFactorLocked(user *userRecord) {
+	if user.hasSecondFactor() {
+		return
+	}
+	user.RecoveryCodeHashes = nil
+	clearSecondFactorFailuresLocked(user)
+}
+
+// clearSecondFactorLocked removes every second factor of the account: the
+// authenticator app, all passkeys and the recovery codes.
+func (m *Manager) clearSecondFactorLocked(user *userRecord, now time.Time) {
+	user.Passkeys = nil
+	m.deleteUserCeremoniesLocked(user.ID)
+	m.removeTOTPLocked(user, now)
 }
 
 func (m *Manager) deleteUserEnrollmentsLocked(userID string) {
@@ -336,7 +368,7 @@ func (m *Manager) ResetUserSecondFactor(userID string) error {
 	if !ok {
 		return fmt.Errorf("user not found")
 	}
-	if user.TOTPSecret == "" {
+	if !user.hasSecondFactor() {
 		return fmt.Errorf("Fuer dieses Konto ist kein zweiter Faktor eingerichtet.")
 	}
 	m.clearSecondFactorLocked(user, now)
@@ -356,6 +388,11 @@ func (m *Manager) cleanupPendingLocked(now time.Time) {
 			delete(m.enrollments, key)
 		}
 	}
+	for key, ceremony := range m.ceremonies {
+		if !ceremony.ExpiresAt.After(now) {
+			delete(m.ceremonies, key)
+		}
+	}
 }
 
 // finishPasswordStep runs after a correct password (or a fresh signup). It
@@ -370,7 +407,7 @@ func (m *Manager) finishPasswordStep(w http.ResponseWriter, r *http.Request, use
 		m.mu.Unlock()
 		return false, ErrNotAuthenticated
 	}
-	hasFactor := user.TOTPSecret != ""
+	hasFactor := user.hasSecondFactor()
 	mustEnroll := !hasFactor && m.secondFactorRequiredLocked(user)
 	if !hasFactor && !mustEnroll {
 		m.mu.Unlock()
@@ -453,6 +490,39 @@ func loginURLWithNext(next string) string {
 	return "/account/login?next=" + url.QueryEscape(next)
 }
 
+// renderSecondStep shows the page of the second login step with the ways
+// this account can pass it.
+func (m *Manager) renderSecondStep(w http.ResponseWriter, r *http.Request, status int, email, userID, message string) {
+	state := m.secondFactorStatus(userID)
+	hasPasskey := len(state.Passkeys) > 0 && m.passkeysAvailable()
+	renderHTMLStatus(w, status, secondFactorLoginTemplate, map[string]any{
+		"CSRFToken":     m.ensureCSRFCookie(w, r),
+		"Email":         email,
+		"Error":         message,
+		"HasApp":        state.Enabled,
+		"HasPasskey":    hasPasskey,
+		"PasskeyScript": hasPasskey,
+		"Title":         m.cfg.PortalTitle,
+	})
+}
+
+// renderForcedSetup shows the setup page of a login that must set up a
+// second factor before its session starts.
+func (m *Manager) renderForcedSetup(w http.ResponseWriter, r *http.Request, email, secret, message string) {
+	data := m.enrollmentViewData(email, secret)
+	passkeys := m.passkeysAvailable()
+	data["CSRFToken"] = m.ensureCSRFCookie(w, r)
+	data["Error"] = message
+	data["Title"] = m.cfg.PortalTitle
+	data["Action"] = "/account/login/2fa/setup"
+	data["Forced"] = true
+	data["PasskeysAvailable"] = passkeys
+	data["PasskeyScript"] = passkeys
+	data["PasskeyBegin"] = "/account/login/2fa/setup/passkey/begin"
+	data["PasskeyFinish"] = "/account/login/2fa/setup/passkey/finish"
+	renderHTML(w, secondFactorSetupTemplate, data)
+}
+
 // HandleAccountLoginSecondFactor is the second login step for an account
 // with a second factor: it asks for a code from the app or a recovery code.
 func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.Request) {
@@ -467,12 +537,7 @@ func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.
 		return
 	}
 	render := func(status int, message string) {
-		renderHTMLStatus(w, status, secondFactorLoginTemplate, map[string]any{
-			"CSRFToken": m.ensureCSRFCookie(w, r),
-			"Email":     email,
-			"Error":     message,
-			"Title":     m.cfg.PortalTitle,
-		})
+		m.renderSecondStep(w, r, status, email, pending.UserID, message)
 	}
 	if r.Method == http.MethodGet {
 		render(http.StatusOK, "")
@@ -503,7 +568,7 @@ func (m *Manager) HandleAccountLoginSecondFactor(w http.ResponseWriter, r *http.
 	m.mu.Lock()
 	current, stillPending := m.pendingLogins[token]
 	user, userOK := m.data.Users[pending.UserID]
-	if !stillPending || !userOK || user.TOTPSecret == "" {
+	if !stillPending || !userOK || !user.hasSecondFactor() {
 		delete(m.pendingLogins, token)
 		m.mu.Unlock()
 		m.clearPendingLoginCookie(w, r)
@@ -577,13 +642,7 @@ func (m *Manager) HandleAccountLoginSecondFactorSetup(w http.ResponseWriter, r *
 		return
 	}
 	render := func(message string) {
-		data := m.enrollmentViewData(email, pending.EnrollSecret)
-		data["CSRFToken"] = m.ensureCSRFCookie(w, r)
-		data["Error"] = message
-		data["Title"] = m.cfg.PortalTitle
-		data["Action"] = "/account/login/2fa/setup"
-		data["Forced"] = true
-		renderHTML(w, secondFactorSetupTemplate, data)
+		m.renderForcedSetup(w, r, email, pending.EnrollSecret, message)
 	}
 	if r.Method == http.MethodGet {
 		render("")
@@ -603,7 +662,7 @@ func (m *Manager) HandleAccountLoginSecondFactorSetup(w http.ResponseWriter, r *
 	m.mu.Lock()
 	current, stillPending := m.pendingLogins[token]
 	user, userOK := m.data.Users[pending.UserID]
-	if !stillPending || !userOK || user.TOTPSecret != "" {
+	if !stillPending || !userOK || user.hasSecondFactor() {
 		delete(m.pendingLogins, token)
 		m.mu.Unlock()
 		m.clearPendingLoginCookie(w, r)
@@ -719,7 +778,7 @@ func (m *Manager) secondFactorCodeNeeded(r *http.Request, userID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	user, ok := m.data.Users[userID]
-	if !ok || user.TOTPSecret == "" {
+	if !ok || !user.hasSecondFactor() {
 		return false
 	}
 	return !m.sessionSecondFactorFreshLocked(r, now)
@@ -743,7 +802,7 @@ func (m *Manager) confirmSecondFactor(r *http.Request, identity *Identity) error
 	}
 	input := r.FormValue("second_factor_code")
 	if strings.TrimSpace(input) == "" {
-		return fmt.Errorf("Bitte den aktuellen Code aus der Authenticator-App eingeben. Die letzte Bestaetigung liegt zu lange zurueck.")
+		return fmt.Errorf("Bitte zuerst den zweiten Faktor bestaetigen, mit einem Code aus der Authenticator-App oder mit dem Passkey. Die letzte Bestaetigung liegt zu lange zurueck.")
 	}
 
 	now := time.Now()
@@ -780,6 +839,10 @@ type SecondFactorStatus struct {
 	EnabledAt         time.Time
 	RecoveryCodesLeft int
 	Required          bool
+	// Enabled is about the authenticator app; Any is true with an app or a
+	// passkey.
+	Any      bool
+	Passkeys []Passkey
 }
 
 func (m *Manager) secondFactorStatus(userID string) SecondFactorStatus {
@@ -793,6 +856,8 @@ func (m *Manager) secondFactorStatus(userID string) SecondFactorStatus {
 		Enabled:           user.TOTPSecret != "",
 		RecoveryCodesLeft: len(user.RecoveryCodeHashes),
 		Required:          m.secondFactorRequiredLocked(user),
+		Any:               user.hasSecondFactor(),
+		Passkeys:          passkeySummaries(user),
 	}
 	if user.TOTPEnabledAt > 0 {
 		status.EnabledAt = time.Unix(user.TOTPEnabledAt, 0)
@@ -845,23 +910,37 @@ func (m *Manager) HandleAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 	case "recovery":
 		notice = "Du hast dich mit einem Wiederherstellungscode angemeldet. Er ist damit verbraucht."
 	case "removed":
-		notice = "Zweiter Faktor entfernt."
+		notice = "Authenticator-App entfernt."
+	case "passkey-added":
+		notice = "Passkey hinzugefuegt."
+	case "passkey-removed":
+		notice = "Passkey entfernt."
 	}
 	m.renderAccountSecondFactor(w, r, identity, notice, "", http.StatusOK)
 }
 
 func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Request, identity *Identity, notice, errText string, status int) {
 	state := m.secondFactorStatus(identity.UserID)
-	if state.Enabled {
+	passkeys := m.passkeysAvailable()
+	needed := m.secondFactorCodeNeeded(r, identity.UserID)
+	needPasskey := needed && passkeys && len(state.Passkeys) > 0
+	// An account with a passkey and no app reaches the app's setup through
+	// ?setup=app; the setup's own form posts to /account/2fa/confirm.
+	appSetup := !state.Enabled && (r.URL.Query().Get("setup") == "app" || r.URL.Path == "/account/2fa/confirm")
+	if state.Any && !appSetup {
 		renderHTMLStatus(w, status, secondFactorManageTemplate, map[string]any{
-			"CSRFToken": m.ensureCSRFCookie(w, r),
-			"Email":     identity.Email,
-			"Status":    state,
-			"NeedCode":  m.secondFactorCodeNeeded(r, identity.UserID),
-			"Notice":    notice,
-			"Error":     errText,
-			"Next":      sanitizeNext(r.URL.Query().Get("next")),
-			"Title":     m.cfg.PortalTitle,
+			"CSRFToken":         m.ensureCSRFCookie(w, r),
+			"Email":             identity.Email,
+			"Status":            state,
+			"NeedCode":          needed && state.Enabled,
+			"NeedPasskey":       needPasskey,
+			"PasskeyNext":       "/account/2fa",
+			"PasskeysAvailable": passkeys,
+			"PasskeyScript":     passkeys,
+			"Notice":            notice,
+			"Error":             errText,
+			"Next":              sanitizeNext(r.URL.Query().Get("next")),
+			"Title":             m.cfg.PortalTitle,
 		})
 		return
 	}
@@ -888,6 +967,14 @@ func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 	data["Title"] = m.cfg.PortalTitle
 	data["Action"] = "/account/2fa/confirm"
 	data["Forced"] = false
+	// With a passkey on the account this page only adds the app; passkeys
+	// are added on the manage page.
+	data["PasskeysAvailable"] = passkeys && !state.Any
+	data["PasskeyScript"] = passkeys
+	data["PasskeyBegin"] = "/account/2fa/passkey/register/begin"
+	data["PasskeyFinish"] = "/account/2fa/passkey/register/finish"
+	data["NeedPasskey"] = needPasskey
+	data["PasskeyNext"] = "/account/2fa?setup=app"
 	renderHTMLStatus(w, status, secondFactorSetupTemplate, data)
 }
 
@@ -898,6 +985,12 @@ func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *http.Request) {
 	identity, ok := m.accountSecondFactorRequest(w, r)
 	if !ok {
+		return
+	}
+	// An account that already has a passkey adds the app only after a
+	// recent check of that passkey.
+	if err := m.confirmSecondFactor(r, identity); err != nil {
+		m.renderAccountSecondFactor(w, r, identity, "", err.Error(), http.StatusOK)
 		return
 	}
 	throttleEmail := normalizeEmail(identity.Email)
@@ -970,7 +1063,7 @@ func (m *Manager) HandleAccountSecondFactorRecovery(w http.ResponseWriter, r *ht
 	}
 	m.mu.Lock()
 	user, userOK := m.data.Users[identity.UserID]
-	if !userOK || user.TOTPSecret == "" {
+	if !userOK || !user.hasSecondFactor() {
 		m.mu.Unlock()
 		http.Redirect(w, r, "/account/2fa", http.StatusFound)
 		return
@@ -1018,8 +1111,9 @@ func (m *Manager) HandleAccountSecondFactorDisable(w http.ResponseWriter, r *htt
 		http.Redirect(w, r, "/account/2fa", http.StatusFound)
 		return
 	}
-	required := m.secondFactorRequiredLocked(user)
-	m.clearSecondFactorLocked(user, now)
+	m.removeTOTPLocked(user, now)
+	// With a passkey left the account still has its second factor.
+	required := m.secondFactorRequiredLocked(user) && !user.hasSecondFactor()
 	if required {
 		m.deleteUserSessionsLocked(user.ID, "")
 	}
@@ -1042,17 +1136,25 @@ const secondFactorLoginTemplate = `
 {{define "body"}}
 <div>
   <h1>Zweiter Schritt</h1>
-  <p class="muted" style="margin-top:.3rem;">Anmeldung als <strong>{{.Email}}</strong>. Gib den 6-stelligen Code aus deiner Authenticator-App ein.</p>
+  <p class="muted" style="margin-top:.3rem;">Anmeldung als <strong>{{.Email}}</strong>. {{if .HasApp}}Gib den 6-stelligen Code aus deiner Authenticator-App ein{{if .HasPasskey}} oder best&auml;tige mit deinem Passkey{{end}}.{{else}}Best&auml;tige mit deinem Passkey.{{end}}</p>
 </div>
 {{if .Error}}<div class="callout danger">{{.Error}}</div>{{end}}
+{{if .HasPasskey}}
+<form method="post" action="/account/login/2fa/passkey/finish" data-passkey="get" data-passkey-begin="/account/login/2fa/passkey/begin" class="stack-sm">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="passkey_response" value="">
+  <p class="hint" data-passkey-error role="alert" hidden></p>
+  <button type="submit" class="btn btn-primary" style="justify-content:center;">Mit Passkey best&auml;tigen</button>
+</form>
+{{end}}
 <form method="post" action="/account/login/2fa" class="stack-sm">
   <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
   <div class="field" style="margin-top:0;">
-    <label for="code">Code</label>
-    <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
-    <p class="hint">Kein Zugriff auf die App? Dann hier einen Wiederherstellungscode eingeben. Jeder gilt einmal.</p>
+    <label for="code">{{if .HasApp}}Code{{else}}Wiederherstellungscode{{end}}</label>
+    <input id="code" name="code" type="text" {{if .HasApp}}inputmode="numeric" {{end}}autocomplete="one-time-code" required{{if not .HasPasskey}} autofocus{{end}}>
+    <p class="hint">{{if .HasApp}}Kein Zugriff auf die App? Dann hier einen Wiederherstellungscode eingeben. Jeder gilt einmal.{{else}}Kein Zugriff auf den Passkey? Dann hier einen Wiederherstellungscode eingeben. Jeder gilt einmal.{{end}}</p>
   </div>
-  <button type="submit" class="btn btn-primary" style="justify-content:center; margin-top:.4rem;">Best&auml;tigen</button>
+  <button type="submit" class="btn{{if not .HasPasskey}} btn-primary{{end}}" style="justify-content:center; margin-top:.4rem;">{{if .HasApp}}Mit Code best&auml;tigen{{else}}Mit Wiederherstellungscode best&auml;tigen{{end}}</button>
 </form>
 <p class="hint"><a href="/account/login">Zur&uuml;ck zur Anmeldung</a></p>
 {{end}}
@@ -1061,13 +1163,14 @@ const secondFactorLoginTemplate = `
 const secondFactorSetupTemplate = `
 {{define "body"}}
 <div>
-  <h1>Zweiten Faktor einrichten</h1>
-  <p class="muted" style="margin-top:.3rem;">{{if .Forced}}F&uuml;r dieses Konto ist ein zweiter Faktor Pflicht. Richte ihn jetzt ein, danach geht die Anmeldung weiter.{{else}}Konto <strong>{{.Email}}</strong>. Nach der Einrichtung fragt die Anmeldung zus&auml;tzlich zum Passwort nach einem Code aus deiner App.{{end}}</p>
+  <h1>{{if .NeedPasskey}}Authenticator-App einrichten{{else}}Zweiten Faktor einrichten{{end}}</h1>
+  <p class="muted" style="margin-top:.3rem;">{{if .Forced}}F&uuml;r dieses Konto ist ein zweiter Faktor Pflicht. Richte ihn jetzt ein, danach geht die Anmeldung weiter.{{else}}Konto <strong>{{.Email}}</strong>. Nach der Einrichtung fragt die Anmeldung zus&auml;tzlich zum Passwort nach einem Code aus deiner App{{if .PasskeysAvailable}} oder nach deinem Passkey{{end}}.{{end}}</p>
 </div>
 {{if .Notice}}<div class="callout success">{{.Notice}}</div>{{end}}
 {{if .Error}}<div class="callout danger">{{.Error}}</div>{{end}}
+` + passkeyConfirmBlock + `
 <div>
-  <div class="fieldset-title" style="margin-top:0;">1. In der Authenticator-App scannen</div>
+  <div class="fieldset-title" style="margin-top:0;">{{if .PasskeysAvailable}}Weg A: Authenticator-App. {{end}}1. In der App scannen</div>
   {{if .QRCode}}<p><img src="{{.QRCode}}" alt="QR-Code f&uuml;r die Authenticator-App" style="background:#fff; padding:.5rem; border-radius:.4rem; max-width:100%;"></p>{{end}}
   <p class="hint">{{if .QRCodeFailed}}Der QR-Code lie&szlig; sich nicht erzeugen. {{end}}Ohne Kamera diesen Schl&uuml;ssel von Hand eintragen (zeitbasiert, 6 Stellen, 30 Sekunden):</p>
   <p class="mono" style="word-break:break-all;">{{.Secret}}</p>
@@ -1085,9 +1188,29 @@ const secondFactorSetupTemplate = `
     <input id="current_password" name="current_password" type="password" required autocomplete="current-password">
   </div>
   {{end}}
-  <button type="submit" class="btn btn-primary" style="justify-content:center; margin-top:.4rem;">Zweiten Faktor aktivieren</button>
+  <button type="submit" class="btn btn-primary" style="justify-content:center; margin-top:.4rem;">{{if .NeedPasskey}}Authenticator-App aktivieren{{else}}Zweiten Faktor aktivieren{{end}}</button>
 </form>
-{{if not .Forced}}<p class="hint"><a href="/account">Zur&uuml;ck zum Account</a></p>{{end}}
+{{if .PasskeysAvailable}}
+<form method="post" action="{{.PasskeyFinish}}" data-passkey="create" data-passkey-begin="{{.PasskeyBegin}}" class="stack-sm">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="passkey_response" value="">
+  <div class="fieldset-title" style="margin-top:0;">Weg B: Passkey</div>
+  <p class="hint">Ein Passkey liegt auf deinem Ger&auml;t, im Passwortmanager oder auf einem Sicherheitsschl&uuml;ssel und wird mit PIN, Fingerabdruck oder Gesicht freigegeben. Er ersetzt den Code aus der App, nicht das Passwort.</p>
+  <div class="field" style="margin-top:0;">
+    <label for="passkey_name">Name des Passkeys</label>
+    <input id="passkey_name" name="passkey_name" type="text" maxlength="60" placeholder="z. B. Laptop">
+  </div>
+  {{if not .Forced}}
+  <div class="field">
+    <label for="passkey_current_password">Aktuelles Passwort</label>
+    <input id="passkey_current_password" name="current_password" type="password" required autocomplete="current-password">
+  </div>
+  {{end}}
+  <p class="hint" data-passkey-error role="alert" hidden></p>
+  <button type="submit" class="btn" style="justify-content:center; margin-top:.4rem;">Passkey einrichten</button>
+</form>
+{{end}}
+{{if not .Forced}}<p class="hint"><a href="{{if .NeedPasskey}}/account/2fa{{else}}/account{{end}}">Zur&uuml;ck</a></p>{{end}}
 {{end}}
 `
 
@@ -1095,14 +1218,16 @@ const recoveryCodesTemplate = `
 {{define "body"}}
 <div>
   <h1>Wiederherstellungscodes</h1>
-  <p class="muted" style="margin-top:.3rem;">Der zweite Faktor ist aktiv. Diese Codes siehst du nur jetzt. Bewahre sie getrennt vom Handy auf, zum Beispiel im Passwortmanager.</p>
+  <p class="muted" style="margin-top:.3rem;">Der zweite Faktor ist aktiv. {{if .Codes}}Diese Codes siehst du nur jetzt. Bewahre sie getrennt vom Handy auf, zum Beispiel im Passwortmanager.{{else}}Deine bisherigen Wiederherstellungscodes gelten weiter.{{end}}</p>
 </div>
+{{if .Codes}}
 <div class="callout success" style="display:block;">
   {{range .Codes}}<div class="mono">{{.}}</div>{{end}}
 </div>
-<p class="hint">Jeder Code ersetzt einmal den Code aus der App, wenn du keinen Zugriff auf sie hast. Fr&uuml;her ausgegebene Codes gelten nicht mehr.</p>
+<p class="hint">Jeder Code ersetzt einmal den zweiten Faktor, wenn du keinen Zugriff auf ihn hast. Fr&uuml;her ausgegebene Codes gelten nicht mehr.</p>
+{{end}}
 <div class="cluster">
-  <a class="btn btn-primary btn-sm" href="{{.Next}}">Ich habe die Codes gesichert, weiter</a>
+  <a class="btn btn-primary btn-sm" href="{{.Next}}">{{if .Codes}}Ich habe die Codes gesichert, weiter{{else}}Weiter{{end}}</a>
 </div>
 {{end}}
 `
@@ -1116,11 +1241,64 @@ const secondFactorManageTemplate = `
 {{if .Notice}}<div class="callout success">{{.Notice}}</div>{{end}}
 {{if .Error}}<div class="callout danger">{{.Error}}</div>{{end}}
 <div class="stat-row">
-  <div class="stat-tile"><div class="label">Authenticator-App</div><div class="value" style="font-size:1.05rem;">aktiv{{if not .Status.EnabledAt.IsZero}} seit {{.Status.EnabledAt.Format "2006-01-02"}}{{end}}</div></div>
-  <div class="stat-tile"><div class="label">Wiederherstellungscodes</div><div class="value">{{.Status.RecoveryCodesLeft}}</div></div>
+  <div class="stat-tile"><div class="label">Authenticator-App</div><div class="value" style="font-size:1.05rem;">{{if .Status.Enabled}}aktiv{{if not .Status.EnabledAt.IsZero}} seit {{.Status.EnabledAt.Format "2006-01-02"}}{{end}}{{else}}keine{{end}}</div></div>
+  <div class="stat-tile"><div class="label">Passkeys</div><div class="value">{{len .Status.Passkeys}}</div></div>
+  <div class="stat-tile"><div class="label">Reservecodes</div><div class="value">{{.Status.RecoveryCodesLeft}}</div></div>
   <div class="stat-tile"><div class="label">Pflicht</div><div class="value" style="font-size:1.05rem;">{{if .Status.Required}}ja{{else}}nein{{end}}</div></div>
 </div>
 {{if .Next}}<div class="cluster"><a class="btn btn-primary btn-sm" href="{{.Next}}">Weiter</a></div>{{end}}
+` + passkeyConfirmBlock + `
+{{if .Status.Passkeys}}
+<div>
+  <div class="fieldset-title" style="margin-top:0;">Passkeys</div>
+  {{range .Status.Passkeys}}
+  <form method="post" action="/account/2fa/passkey/delete" class="stack-sm" style="margin-top:.6rem;">
+    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    <input type="hidden" name="passkey_id" value="{{.ID}}">
+    <div><strong>{{.Name}}</strong> <span class="row-sub">eingerichtet {{.CreatedAt.Format "2006-01-02"}}, {{if .LastUsedAt.IsZero}}noch nicht benutzt{{else}}zuletzt benutzt {{.LastUsedAt.Format "2006-01-02"}}{{end}}</span></div>
+    {{if $.NeedCode}}
+    <div class="field" style="margin-top:0;">
+      <label>Code aus der App oder Wiederherstellungscode
+      <input name="second_factor_code" type="text" autocomplete="one-time-code"{{if not $.NeedPasskey}} required{{end}}></label>
+    </div>
+    {{end}}
+    <label class="checkbox-row"><input type="checkbox" name="confirm_passkey_delete" value="1" required><span>Diesen Passkey entfernen.</span></label>
+    <button type="submit" class="btn btn-sm btn-danger" style="width:fit-content;">Passkey entfernen</button>
+  </form>
+  {{end}}
+</div>
+{{end}}
+
+{{if .PasskeysAvailable}}
+<details>
+  <summary>Passkey hinzuf&uuml;gen</summary>
+  <form method="post" action="/account/2fa/passkey/register/finish" data-passkey="create" data-passkey-begin="/account/2fa/passkey/register/begin" class="stack-sm" style="margin-top:.8rem;">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="passkey_response" value="">
+    <p class="hint">Ein Passkey liegt auf deinem Ger&auml;t, im Passwortmanager oder auf einem Sicherheitsschl&uuml;ssel. Er ersetzt den Code aus der App, nicht das Passwort.</p>
+    <div class="field" style="margin-top:0;">
+      <label for="passkey_name">Name des Passkeys</label>
+      <input id="passkey_name" name="passkey_name" type="text" maxlength="60" placeholder="z. B. Laptop">
+    </div>
+    <div class="field">
+      <label for="passkey_current_password">Aktuelles Passwort</label>
+      <input id="passkey_current_password" name="current_password" type="password" required autocomplete="current-password">
+    </div>
+    {{if .NeedCode}}
+    <div class="field">
+      <label for="passkey_second_factor_code">Code aus der App</label>
+      <input id="passkey_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
+    </div>
+    {{end}}
+    <p class="hint" data-passkey-error role="alert" hidden></p>
+    <button type="submit" class="btn btn-sm" style="width:fit-content;">Passkey einrichten</button>
+  </form>
+</details>
+{{end}}
+
+{{if not .Status.Enabled}}
+<p><a class="btn btn-sm" href="/account/2fa?setup=app">Authenticator-App einrichten</a></p>
+{{end}}
 
 <details>
   <summary>Neue Wiederherstellungscodes erzeugen</summary>
@@ -1130,28 +1308,30 @@ const secondFactorManageTemplate = `
     {{if .NeedCode}}
     <div class="field" style="margin-top:0;">
       <label for="recovery_second_factor_code">Code aus der App</label>
-      <input id="recovery_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+      <input id="recovery_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
     <button type="submit" class="btn btn-sm" style="width:fit-content;">Neue Codes erzeugen</button>
   </form>
 </details>
 
+{{if .Status.Enabled}}
 <details>
-  <summary>Zweiten Faktor entfernen oder auf ein neues Ger&auml;t umziehen</summary>
+  <summary>Authenticator-App entfernen oder auf ein neues Ger&auml;t umziehen</summary>
   <form method="post" action="/account/2fa/disable" class="stack-sm" style="margin-top:.8rem;">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-    <p class="hint">{{if .Status.Required}}F&uuml;r dieses Konto ist ein zweiter Faktor Pflicht. Nach dem Entfernen wirst du abgemeldet und richtest bei der n&auml;chsten Anmeldung einen neuen ein.{{else}}Danach reicht wieder das Passwort. Du kannst jederzeit einen neuen Faktor einrichten.{{end}}</p>
+    <p class="hint">{{if .Status.Passkeys}}Deine Passkeys bleiben als zweiter Faktor bestehen.{{else if .Status.Required}}F&uuml;r dieses Konto ist ein zweiter Faktor Pflicht. Nach dem Entfernen wirst du abgemeldet und richtest bei der n&auml;chsten Anmeldung einen neuen ein.{{else}}Danach reicht wieder das Passwort. Du kannst jederzeit einen neuen Faktor einrichten.{{end}}</p>
     {{if .NeedCode}}
     <div class="field" style="margin-top:0;">
       <label for="disable_second_factor_code">Code aus der App oder Wiederherstellungscode</label>
-      <input id="disable_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code" required>
+      <input id="disable_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
-    <label class="checkbox-row"><input type="checkbox" name="confirm_disable" value="1" required><span>Ich will den zweiten Faktor und alle Wiederherstellungscodes dieses Kontos entfernen.</span></label>
-    <button type="submit" class="btn btn-sm btn-danger" style="width:fit-content;">Zweiten Faktor entfernen</button>
+    <label class="checkbox-row"><input type="checkbox" name="confirm_disable" value="1" required><span>Ich will die Authenticator-App dieses Kontos entfernen{{if not .Status.Passkeys}}, samt allen Wiederherstellungscodes{{end}}.</span></label>
+    <button type="submit" class="btn btn-sm btn-danger" style="width:fit-content;">Authenticator-App entfernen</button>
   </form>
 </details>
+{{end}}
 
 <p class="hint"><a href="/account">Zur&uuml;ck zum Account</a></p>
 {{end}}

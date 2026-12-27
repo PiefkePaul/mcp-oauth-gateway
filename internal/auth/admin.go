@@ -844,7 +844,7 @@ func (m *Manager) userSummaryLocked(user *userRecord) User {
 		CreatedAt:  time.Unix(user.CreatedAt, 0),
 		UpdatedAt:  time.Unix(user.UpdatedAt, 0),
 
-		SecondFactorEnabled:  user.TOTPSecret != "",
+		SecondFactorEnabled:  user.hasSecondFactor(),
 		SecondFactorRequired: m.secondFactorRequiredLocked(user),
 	}
 }

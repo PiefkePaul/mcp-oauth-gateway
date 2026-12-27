@@ -252,6 +252,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/account/2fa":
 		s.authManager.HandleAccountSecondFactor(w, r)
 		return
+	case "/account/passkey.js":
+		s.authManager.HandlePasskeyScript(w, r)
+		return
+	case "/account/login/2fa/passkey/begin":
+		s.authManager.HandlePasskeyLoginBegin(w, r)
+		return
+	case "/account/login/2fa/passkey/finish":
+		s.authManager.HandlePasskeyLoginFinish(w, r)
+		return
+	case "/account/login/2fa/setup/passkey/begin":
+		s.authManager.HandlePasskeySetupBegin(w, r)
+		return
+	case "/account/login/2fa/setup/passkey/finish":
+		s.authManager.HandlePasskeySetupFinish(w, r)
+		return
+	case "/account/2fa/passkey/register/begin":
+		s.authManager.HandleAccountPasskeyRegisterBegin(w, r)
+		return
+	case "/account/2fa/passkey/register/finish":
+		s.authManager.HandleAccountPasskeyRegisterFinish(w, r)
+		return
+	case "/account/2fa/passkey/confirm/begin":
+		s.authManager.HandleAccountPasskeyConfirmBegin(w, r)
+		return
+	case "/account/2fa/passkey/confirm/finish":
+		s.authManager.HandleAccountPasskeyConfirmFinish(w, r)
+		return
+	case "/account/2fa/passkey/delete":
+		s.authManager.HandleAccountPasskeyDelete(w, r)
+		return
 	case "/account/2fa/confirm":
 		s.authManager.HandleAccountSecondFactorConfirm(w, r)
 		return
