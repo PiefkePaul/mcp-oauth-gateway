@@ -770,3 +770,52 @@ func regexpFirst(t *testing.T, pattern, text string) string {
 	}
 	return match[1]
 }
+
+func TestAddingTheAppToAPasskeyAccountNeedsAFreshCheck(t *testing.T) {
+	manager, _, _ := pkAccount(t)
+	stale := sfSignedIn(t, manager, 11*time.Minute)
+
+	page := httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(page, sfRequest(http.MethodGet, "/account/2fa?setup=app", nil, stale))
+	secret := sfSecretFromPage(t, page.Body.String())
+	rec := pkCall(manager.HandleAccountSecondFactorConfirm, "/account/2fa/confirm",
+		url.Values{"code": {sfCode(t, secret, 0)}, "current_password": {sfPassword}}, stale)
+	if sfUser(t, manager, sfEmail).TOTPSecret != "" {
+		t.Fatalf("password and app code alone must not add an app to an account with a passkey: %d", rec.Code)
+	}
+}
+
+func TestPasskeyStepHonoursTheBlockOnTheAccount(t *testing.T) {
+	manager, device, _ := pkAccount(t)
+	rec := sfPasswordStep(manager, sfEmail, "")
+	pending := sfCookie(rec, pendingLoginCookieName)
+	begin := pkCall(manager.HandlePasskeyLoginBegin, "/account/login/2fa/passkey/begin", nil, pending)
+	answer := device.assert(t, begin.Body.String())
+
+	manager.mu.Lock()
+	for _, user := range manager.data.Users {
+		user.SecondFactorBlockedUntil = time.Now().Add(10 * time.Minute).Unix()
+	}
+	manager.mu.Unlock()
+
+	rec = pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {answer}}, pending)
+	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, sessionCookieName) != nil || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("a blocked account must not sign in, even with the right passkey: %d", rec.Code)
+	}
+}
+
+func TestFailedPasskeyAnswersCountForTheLoginThrottle(t *testing.T) {
+	manager, _, _ := pkAccount(t)
+	rec := sfPasswordStep(manager, sfEmail, "")
+	pending := sfCookie(rec, pendingLoginCookieName)
+	if manager.loginBlockedFor(sfEmail, "203.0.113.7") > 0 {
+		t.Fatalf("nothing is throttled before the first wrong answer")
+	}
+	for i := 0; i < loginPairLimit; i++ {
+		pkCall(manager.HandlePasskeyLoginBegin, "/account/login/2fa/passkey/begin", nil, pending)
+		pkCall(manager.HandlePasskeyLoginFinish, "/account/login/2fa/passkey/finish", url.Values{"passkey_response": {"{}"}}, pending)
+	}
+	if manager.loginBlockedFor(sfEmail, "203.0.113.7") == 0 {
+		t.Fatalf("%d wrong passkey answers must close the login for this address", loginPairLimit)
+	}
+}
