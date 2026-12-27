@@ -2691,7 +2691,7 @@ func renderAdminHTML(w http.ResponseWriter, status int, data dashboardData) {
 		"upstreamBearerConfigured": upstreamBearerConfigured,
 	}).Parse(adminDashboardTemplate))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", webui.HTMLCacheControl)
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
