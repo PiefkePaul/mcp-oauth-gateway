@@ -2,7 +2,10 @@ ARG BUILDPLATFORM
 ARG TARGETOS
 ARG TARGETARCH
 
-FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build
+# Both base images are fixed by digest (see README, "Festgelegte Actions und
+# Basis-Images"). The golang digest also fixes the Go patch release: raise it
+# together with the version in go.mod.
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS build
 
 WORKDIR /src
 
@@ -18,7 +21,7 @@ ARG TARGETARCH
 RUN test -n "$TARGETOS" && test -n "$TARGETARCH" \
     && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/mcp-oauth-gateway ./cmd/mcp-oauth-gateway
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # Fixed, unprivileged account. The numeric IDs are part of the image contract:
 # bind-mounted /config and /data must be writable for them (or the container is
