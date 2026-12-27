@@ -866,6 +866,7 @@ const passkeyConfirmBlock = `
   <input type="hidden" name="passkey_response" value="">
   <input type="hidden" name="next" value="{{.PasskeyNext}}">
   <p class="hint">&Auml;nderungen an Passwort, Tokens und zweitem Faktor brauchen eine Best&auml;tigung mit dem zweiten Faktor, die h&ouml;chstens 10 Minuten alt ist.</p>
+  {{if .CodeLabel}}<p class="hint">Ohne Passkey zur Hand gen&uuml;gt in den Formularen ein Code im Feld &bdquo;{{.CodeLabel}}&ldquo;.</p>{{end}}
   <p class="hint" data-passkey-error role="alert" hidden></p>
   <button type="submit" class="btn btn-sm" style="width:fit-content;">Mit Passkey best&auml;tigen</button>
 </form>

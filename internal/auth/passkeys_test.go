@@ -476,8 +476,11 @@ func TestPasskeyRenewsTheConfirmationForSensitiveActions(t *testing.T) {
 	}
 	page := httptest.NewRecorder()
 	manager.HandleAccount(page, sfRequest(http.MethodGet, "/account", nil, session))
-	if !strings.Contains(page.Body.String(), `data-passkey-begin="/account/2fa/passkey/confirm/begin"`) || strings.Contains(page.Body.String(), `name="second_factor_code"`) {
-		t.Fatalf("an account with only a passkey is asked for the passkey, not for a code")
+	if !strings.Contains(page.Body.String(), `data-passkey-begin="/account/2fa/passkey/confirm/begin"`) {
+		t.Fatalf("an account with a passkey is offered the passkey for the confirmation")
+	}
+	if !strings.Contains(page.Body.String(), `name="second_factor_code"`) || !strings.Contains(page.Body.String(), ">Wiederherstellungscode</label>") || strings.Contains(page.Body.String(), "Code aus der Authenticator-App") {
+		t.Fatalf("without the passkey at hand a recovery code must be able to confirm, and no app code is asked for")
 	}
 
 	begin := pkCall(manager.HandleAccountPasskeyConfirmBegin, "/account/2fa/passkey/confirm/begin", nil, session)
@@ -503,6 +506,26 @@ func TestPasskeyRenewsTheConfirmationForSensitiveActions(t *testing.T) {
 	pkCall(manager.HandleAccountPasskeyConfirmFinish, "/account/2fa/passkey/confirm/finish", url.Values{"passkey_response": {"{}"}}, stale)
 	if !manager.secondFactorCodeNeeded(sfRequest(http.MethodGet, "/account", nil, stale), sfUser(t, manager, sfEmail).ID) {
 		t.Fatalf("a failed check must not count as confirmation")
+	}
+}
+
+func TestRecoveryCodeConfirmsWhenThePasskeyIsGone(t *testing.T) {
+	manager := newTestManager(t, sfEmail, sfPassword)
+	first := sfSignedIn(t, manager, 0)
+	rec := pkRegister(t, manager, first, pkNewDevice(), "Verloren")
+	code := regexpFirst(t, `<div class="mono">([^<]+)</div>`, rec.Body.String())
+	stale := sfSignedIn(t, manager, 11*time.Minute)
+
+	page := httptest.NewRecorder()
+	manager.HandleAccountSecondFactor(page, sfRequest(http.MethodGet, "/account/2fa", nil, stale))
+	if strings.Count(page.Body.String(), `name="second_factor_code"`) < 3 {
+		t.Fatalf("the factor page must take a recovery code for removing, adding and new codes")
+	}
+	passkeyID := sfUser(t, manager, sfEmail).Passkeys[0].ID
+	rec = pkCall(manager.HandleAccountPasskeyDelete, "/account/2fa/passkey/delete",
+		url.Values{"passkey_id": {passkeyID}, "confirm_passkey_delete": {"1"}, "second_factor_code": {code}}, stale)
+	if len(sfUser(t, manager, sfEmail).Passkeys) != 0 {
+		t.Fatalf("a recovery code must be enough to remove a lost passkey: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -1058,7 +1058,8 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 		"TokenRoutes":    m.accountResourceOptions(identity),
 		"UnboundRefused": m.cfg.RequireBoundPersonalTokens,
 		"SecondFactor":   factor,
-		"NeedCode":       needed && factor.Enabled,
+		"NeedCode":       needed,
+		"CodeLabel":      secondFactorCodeLabel(factor),
 		"NeedPasskey":    needPasskey,
 		"PasskeyNext":    "/account",
 		"PasskeyScript":  needPasskey,
@@ -3457,8 +3458,8 @@ const accountTemplate = `
   </div>
   {{if .NeedCode}}
   <div class="field full" style="margin-top:0;">
-    <label for="token_second_factor_code">Code aus der Authenticator-App</label>
-    <input id="token_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    <label for="token_second_factor_code">{{.CodeLabel}}</label>
+    <input id="token_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     <p class="hint">Die letzte Best&auml;tigung mit dem zweiten Faktor liegt mehr als 10 Minuten zur&uuml;ck.</p>
   </div>
   {{end}}
@@ -3526,8 +3527,8 @@ const accountTemplate = `
     </div>
     {{if .NeedCode}}
     <div class="field">
-      <label for="password_second_factor_code">Code aus der Authenticator-App</label>
-      <input id="password_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+      <label for="password_second_factor_code">{{.CodeLabel}}</label>
+      <input id="password_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
     <label class="checkbox-row"><input type="checkbox" name="revoke_personal_tokens" value="1" checked><span>Auch alle Bearer Tokens widerrufen (empfohlen, wenn das alte Passwort bekannt geworden sein k&ouml;nnte)</span></label>

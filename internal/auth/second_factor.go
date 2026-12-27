@@ -833,6 +833,16 @@ func (m *Manager) confirmSecondFactor(r *http.Request, identity *Identity) error
 	return err
 }
 
+// secondFactorCodeLabel names what the code field of a confirmation takes.
+// Recovery codes work for every account with a factor, so an account whose
+// passkey is not at hand can still confirm.
+func secondFactorCodeLabel(state SecondFactorStatus) string {
+	if state.Enabled {
+		return "Code aus der Authenticator-App oder Wiederherstellungscode"
+	}
+	return "Wiederherstellungscode"
+}
+
 // SecondFactorStatus is what the account pages show about a user's factor.
 type SecondFactorStatus struct {
 	Enabled           bool
@@ -932,7 +942,8 @@ func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 			"CSRFToken":         m.ensureCSRFCookie(w, r),
 			"Email":             identity.Email,
 			"Status":            state,
-			"NeedCode":          needed && state.Enabled,
+			"NeedCode":          needed,
+			"CodeLabel":         secondFactorCodeLabel(state),
 			"NeedPasskey":       needPasskey,
 			"PasskeyNext":       "/account/2fa",
 			"PasskeysAvailable": passkeys,
@@ -1258,7 +1269,7 @@ const secondFactorManageTemplate = `
     <div><strong>{{.Name}}</strong> <span class="row-sub">eingerichtet {{.CreatedAt.Format "2006-01-02"}}, {{if .LastUsedAt.IsZero}}noch nicht benutzt{{else}}zuletzt benutzt {{.LastUsedAt.Format "2006-01-02"}}{{end}}</span></div>
     {{if $.NeedCode}}
     <div class="field" style="margin-top:0;">
-      <label>Code aus der App oder Wiederherstellungscode
+      <label>{{$.CodeLabel}}
       <input name="second_factor_code" type="text" autocomplete="one-time-code"{{if not $.NeedPasskey}} required{{end}}></label>
     </div>
     {{end}}
@@ -1286,8 +1297,8 @@ const secondFactorManageTemplate = `
     </div>
     {{if .NeedCode}}
     <div class="field">
-      <label for="passkey_second_factor_code">Code aus der App</label>
-      <input id="passkey_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
+      <label for="passkey_second_factor_code">{{.CodeLabel}}</label>
+      <input id="passkey_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
     <p class="hint" data-passkey-error role="alert" hidden></p>
@@ -1307,8 +1318,8 @@ const secondFactorManageTemplate = `
     <p class="hint">Erzeugt zehn neue Codes. Die bisherigen gelten danach nicht mehr.</p>
     {{if .NeedCode}}
     <div class="field" style="margin-top:0;">
-      <label for="recovery_second_factor_code">Code aus der App</label>
-      <input id="recovery_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
+      <label for="recovery_second_factor_code">{{.CodeLabel}}</label>
+      <input id="recovery_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
     <button type="submit" class="btn btn-sm" style="width:fit-content;">Neue Codes erzeugen</button>
@@ -1323,7 +1334,7 @@ const secondFactorManageTemplate = `
     <p class="hint">{{if .Status.Passkeys}}Deine Passkeys bleiben als zweiter Faktor bestehen.{{else if .Status.Required}}F&uuml;r dieses Konto ist ein zweiter Faktor Pflicht. Nach dem Entfernen wirst du abgemeldet und richtest bei der n&auml;chsten Anmeldung einen neuen ein.{{else}}Danach reicht wieder das Passwort. Du kannst jederzeit einen neuen Faktor einrichten.{{end}}</p>
     {{if .NeedCode}}
     <div class="field" style="margin-top:0;">
-      <label for="disable_second_factor_code">Code aus der App oder Wiederherstellungscode</label>
+      <label for="disable_second_factor_code">{{.CodeLabel}}</label>
       <input id="disable_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
