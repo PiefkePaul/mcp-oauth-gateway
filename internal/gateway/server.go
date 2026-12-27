@@ -101,6 +101,8 @@ func authConfigFor(cfg *config.Config) auth.Config {
 		RefreshTokenReuseGrace:     cfg.Auth.RefreshTokenReuseGrace,
 		AuthorizationCodeTTL:       cfg.Auth.AuthorizationCodeTTL,
 		SessionTTL:                 cfg.Auth.SessionTTL,
+		AdminSessionTTL:            cfg.Auth.AdminSessionTTL,
+		AdminReconfirmAfter:        cfg.Auth.AdminReconfirmAfter,
 		PublicBaseURL:              cfg.PublicBaseURL,
 		PortalTitle:                cfg.AccountPortalTitle,
 		AllowSelfSignup:            cfg.AllowSelfSignup,
@@ -251,6 +253,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/account/2fa":
 		s.authManager.HandleAccountSecondFactor(w, r)
+		return
+	case "/account/confirm":
+		s.authManager.HandleAccountConfirm(w, r)
 		return
 	case "/account/passkey.js":
 		s.authManager.HandlePasskeyScript(w, r)

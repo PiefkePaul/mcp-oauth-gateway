@@ -72,6 +72,13 @@ type Config struct {
 	RefreshTokenReuseGrace time.Duration
 	AuthorizationCodeTTL   time.Duration
 	SessionTTL             time.Duration
+	// AdminSessionTTL caps how long a browser session of an admin lasts.
+	// Zero, or a value above SessionTTL, means SessionTTL.
+	AdminSessionTTL time.Duration
+	// AdminReconfirmAfter is how old the last second-factor check of a
+	// session may be before the admin area asks for a new one. It only
+	// concerns accounts that have a second factor. Zero turns it off.
+	AdminReconfirmAfter    time.Duration
 	PublicBaseURL          string
 	PortalTitle            string
 	AllowSelfSignup        bool
@@ -275,6 +282,9 @@ type sessionRecord struct {
 	Token     string `json:"token"`
 	UserID    string `json:"user_id"`
 	ExpiresAt int64  `json:"expires_at"`
+	// CreatedAt is when the session started. Sessions from before this
+	// field have zero here.
+	CreatedAt int64 `json:"created_at,omitempty"`
 	// SecondFactorAt is when this session last passed a second-factor
 	// check, zero if never.
 	SecondFactorAt int64 `json:"second_factor_at,omitempty"`
@@ -815,18 +825,11 @@ func (m *Manager) HandleAccountLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid CSRF token", http.StatusBadRequest)
 		return
 	}
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		_ = m.deleteSession(cookie.Value)
+	if token := m.sessionToken(r); token != "" {
+		_ = m.deleteSession(token)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-		Secure:   m.cookieSecure(r),
-		SameSite: http.SameSiteLaxMode,
-	})
+	m.expireSessionCookie(w, r, m.sessionCookieNameFor(r))
+	m.dropLegacySessionCookie(w, r)
 	http.Redirect(w, r, "/account/login", http.StatusFound)
 }
 
@@ -875,10 +878,7 @@ func (m *Manager) HandleAccountPassword(w http.ResponseWriter, r *http.Request) 
 		m.renderAccount(w, r, identity, "", "New password confirmation does not match")
 		return
 	}
-	keepSession := ""
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		keepSession = cookie.Value
-	}
+	keepSession := m.sessionToken(r)
 	if err := m.changeUserPassword(identity.UserID, r.FormValue("current_password"), newPassword, keepSession, r.FormValue("revoke_personal_tokens") == "1"); err != nil {
 		m.renderAccount(w, r, identity, "", err.Error())
 		return
@@ -2543,22 +2543,29 @@ func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Re
 	session := &sessionRecord{
 		Token:     randomToken(32),
 		UserID:    userID,
-		ExpiresAt: now.Add(m.cfg.SessionTTL).Unix(),
+		CreatedAt: now.Unix(),
 	}
 	if !secondFactorAt.IsZero() {
 		session.SecondFactorAt = secondFactorAt.Unix()
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.cleanupLocked(now)
+	ttl := m.cfg.SessionTTL
+	if user, ok := m.data.Users[userID]; ok && user.IsAdmin {
+		ttl = m.adminSessionTTL()
+	}
+	session.ExpiresAt = now.Add(ttl).Unix()
 	m.data.Sessions[session.Token] = session
-	if err := m.saveLocked(); err != nil {
+	err := m.saveLocked()
+	m.mu.Unlock()
+	if err != nil {
 		return err
 	}
 
+	m.dropLegacySessionCookie(w, r)
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     m.sessionCookieNameFor(r),
 		Value:    session.Token,
 		Path:     "/",
 		HttpOnly: true,
@@ -2569,6 +2576,73 @@ func (m *Manager) startSessionWithSecondFactor(w http.ResponseWriter, r *http.Re
 	return nil
 }
 
+// sessionStart is when a session began. Sessions from before CreatedAt
+// existed all got the full SessionTTL, so their start follows from the end.
+func (m *Manager) sessionStart(session *sessionRecord) time.Time {
+	if session.CreatedAt > 0 {
+		return time.Unix(session.CreatedAt, 0)
+	}
+	return time.Unix(session.ExpiresAt, 0).Add(-m.cfg.SessionTTL)
+}
+
+// adminSessionTTL is the session lifetime of an admin: AdminSessionTTL
+// where it is set and shorter than SessionTTL, otherwise SessionTTL.
+func (m *Manager) adminSessionTTL() time.Duration {
+	if m.cfg.AdminSessionTTL > 0 && m.cfg.AdminSessionTTL < m.cfg.SessionTTL {
+		return m.cfg.AdminSessionTTL
+	}
+	return m.cfg.SessionTTL
+}
+
+// sessionCookieNameFor returns the session cookie name. Over HTTPS it
+// carries the __Host- prefix: browsers then only accept it from this exact
+// host, with Secure and Path=/, so a sibling subdomain cannot plant a
+// session cookie of its own choosing.
+func (m *Manager) sessionCookieNameFor(r *http.Request) string {
+	if m.cookieSecure(r) {
+		return "__Host-" + sessionCookieName
+	}
+	return sessionCookieName
+}
+
+// sessionToken returns the session token the request carries, or "".
+func (m *Manager) sessionToken(r *http.Request) string {
+	cookie, err := r.Cookie(m.sessionCookieNameFor(r))
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
+}
+
+func (m *Manager) expireSessionCookie(w http.ResponseWriter, r *http.Request, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+		Secure:   m.cookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// dropLegacySessionCookie removes the session cookie without the __Host-
+// prefix that browsers still hold from before the prefix. The gateway no
+// longer reads it over HTTPS; its session ends here as well.
+func (m *Manager) dropLegacySessionCookie(w http.ResponseWriter, r *http.Request) {
+	if !m.cookieSecure(r) {
+		return
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return
+	}
+	if cookie.Value != "" {
+		_ = m.deleteSession(cookie.Value)
+	}
+	m.expireSessionCookie(w, r, sessionCookieName)
+}
+
 func (m *Manager) deleteSession(token string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2577,8 +2651,8 @@ func (m *Manager) deleteSession(token string) error {
 }
 
 func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil {
+	token := m.sessionToken(r)
+	if token == "" {
 		return nil, ErrNotAuthenticated
 	}
 
@@ -2587,17 +2661,24 @@ func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
 	defer m.mu.Unlock()
 	m.cleanupLocked(now)
 
-	session, ok := m.data.Sessions[cookie.Value]
+	session, ok := m.data.Sessions[token]
 	if !ok {
 		return nil, ErrNotAuthenticated
 	}
 	if session.ExpiresAt <= now.Unix() {
-		delete(m.data.Sessions, cookie.Value)
+		delete(m.data.Sessions, token)
 		_ = m.saveLocked()
 		return nil, ErrNotAuthenticated
 	}
 	user, ok := m.data.Users[session.UserID]
 	if !ok {
+		return nil, ErrNotAuthenticated
+	}
+	// An admin's session ends after the shorter admin lifetime, also when
+	// the account became admin after the session started.
+	if user.IsAdmin && !now.Before(m.sessionStart(session).Add(m.adminSessionTTL())) {
+		delete(m.data.Sessions, token)
+		_ = m.saveLocked()
 		return nil, ErrNotAuthenticated
 	}
 	// A session only counts if it went through the second step whenever

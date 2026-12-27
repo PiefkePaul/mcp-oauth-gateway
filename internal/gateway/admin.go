@@ -1545,6 +1545,18 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*auth.Ide
 		http.Error(w, "admin access required", http.StatusForbidden)
 		return nil, false
 	}
+	// The admin area wants a recent second-factor check. A page view comes
+	// back to the same address afterwards. A form that was sent is not
+	// carried out and not replayed: the browser lands on the admin start
+	// and the admin repeats the action.
+	if s.authManager.AdminConfirmationNeeded(r, identity) {
+		next := "/admin"
+		if r.Method == http.MethodGet {
+			next = r.URL.RequestURI()
+		}
+		http.Redirect(w, r, auth.ConfirmURL(next), http.StatusSeeOther)
+		return nil, false
+	}
 	return identity, true
 }
 

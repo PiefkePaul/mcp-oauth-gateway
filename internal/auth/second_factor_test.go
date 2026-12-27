@@ -176,7 +176,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/account/login/2fa" {
 		t.Fatalf("the password step must lead to the second step: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	if sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+	if sfCookie(rec, testSessionCookie) != nil || sfSessionCount(manager) != 0 {
 		t.Fatalf("there must be no session after the password alone")
 	}
 	pending := sfCookie(rec, pendingLoginCookieName)
@@ -185,7 +185,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 	}
 
 	// The pending login is not a session.
-	if sfSessionWorks(manager, &http.Cookie{Name: sessionCookieName, Value: pending.Value}) {
+	if sfSessionWorks(manager, &http.Cookie{Name: testSessionCookie, Value: pending.Value}) {
 		t.Fatalf("the pending login must not work as a session")
 	}
 
@@ -197,7 +197,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfWrongCode(t, secret)}}, pending))
-	if rec.Code != http.StatusOK || sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+	if rec.Code != http.StatusOK || sfCookie(rec, testSessionCookie) != nil || sfSessionCount(manager) != 0 {
 		t.Fatalf("a wrong code must not start a session: %d", rec.Code)
 	}
 
@@ -207,7 +207,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/authorize?client_id=abc&state=1" {
 		t.Fatalf("the right code must continue to next: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	session := sfCookie(rec, sessionCookieName)
+	session := sfCookie(rec, testSessionCookie)
 	if !sfSessionWorks(manager, session) {
 		t.Fatalf("expected a working session after both steps")
 	}
@@ -215,7 +215,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 	// The pending login is used up.
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 1)}}, pending))
-	if rec.Header().Get("Location") != "/account/login" || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Header().Get("Location") != "/account/login" || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a used pending login must lead back to the login: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
@@ -223,7 +223,7 @@ func TestLoginWithSecondFactorNeedsBothSteps(t *testing.T) {
 	pending = sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {code}}, pending))
-	if rec.Code != http.StatusOK || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Code != http.StatusOK || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a code must not be accepted twice: %d", rec.Code)
 	}
 }
@@ -274,7 +274,7 @@ func TestRecoveryCodeWorksOnceAndIsStoredAsHash(t *testing.T) {
 	rec := httptest.NewRecorder()
 	// Typed in upper case and with spaces.
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {" " + strings.ToUpper(codes[3]) + " "}}, pending))
-	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("a recovery code must sign in: %d %s", rec.Code, rec.Body.String())
 	}
 	if !strings.HasPrefix(rec.Header().Get("Location"), "/account/2fa?notice=recovery") {
@@ -290,7 +290,7 @@ func TestRecoveryCodeWorksOnceAndIsStoredAsHash(t *testing.T) {
 	pending = sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {codes[3]}}, pending))
-	if rec.Code != http.StatusOK || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Code != http.StatusOK || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a recovery code must not work twice: %d", rec.Code)
 	}
 }
@@ -378,12 +378,12 @@ func TestRequiredFactorIsSetUpAtLoginBeforeAnySession(t *testing.T) {
 
 	// Members are not affected by "admins".
 	rec := sfPasswordStep(manager, "member@example.com", "")
-	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("a member must sign in with the password alone: %d", rec.Code)
 	}
 
 	rec = sfPasswordStep(manager, sfEmail, "/admin")
-	if rec.Header().Get("Location") != "/account/login/2fa/setup" || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Header().Get("Location") != "/account/login/2fa/setup" || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("an admin without a factor must be sent to the setup: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 	pending := sfCookie(rec, pendingLoginCookieName)
@@ -391,7 +391,7 @@ func TestRequiredFactorIsSetUpAtLoginBeforeAnySession(t *testing.T) {
 	// The code step is not a way around the setup.
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {"000000"}}, pending))
-	if rec.Header().Get("Location") != "/account/login" || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Header().Get("Location") != "/account/login" || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("the code step must refuse a login that waits for the setup")
 	}
 
@@ -405,7 +405,7 @@ func TestRequiredFactorIsSetUpAtLoginBeforeAnySession(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactorSetup(rec, sfRequest(http.MethodPost, "/account/login/2fa/setup", url.Values{"code": {sfWrongCode(t, secret)}}, pending))
-	if sfCookie(rec, sessionCookieName) != nil {
+	if sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("a wrong code must not finish the setup")
 	}
 	manager.mu.Lock()
@@ -420,7 +420,7 @@ func TestRequiredFactorIsSetUpAtLoginBeforeAnySession(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Wiederherstellungscodes") || !strings.Contains(rec.Body.String(), `href="/admin"`) {
 		t.Fatalf("expected the recovery codes and the way on to next: %d", rec.Code)
 	}
-	if !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("expected a session after the setup")
 	}
 	manager.mu.Lock()
@@ -444,7 +444,7 @@ func TestRequiringAFactorEndsSessionsOfAccountsWithoutOne(t *testing.T) {
 		t.Fatalf("create member: %v", err)
 	}
 	rec := sfPasswordStep(manager, "member@example.com", "")
-	if rec.Header().Get("Location") != "/account/login/2fa/setup" || sfCookie(rec, sessionCookieName) != nil {
+	if rec.Header().Get("Location") != "/account/login/2fa/setup" || sfCookie(rec, testSessionCookie) != nil {
 		t.Fatalf("with \"all\" a member must set up a factor too")
 	}
 }
@@ -508,7 +508,7 @@ func sfSignedIn(t *testing.T, manager *Manager, age time.Duration) *http.Cookie 
 	if err := manager.startSessionWithSecondFactor(rec, sfRequest(http.MethodGet, "/", nil), userID, time.Now().Add(-age)); err != nil {
 		t.Fatalf("start session: %v", err)
 	}
-	return sfCookie(rec, sessionCookieName)
+	return sfCookie(rec, testSessionCookie)
 }
 
 func TestTokenCreationNeedsAFreshSecondFactor(t *testing.T) {
@@ -681,7 +681,7 @@ func TestAdminResetRemovesFactorAndSessions(t *testing.T) {
 		t.Fatalf("the reset must end the user's sessions")
 	}
 	rec := sfPasswordStep(manager, sfEmail, "")
-	if !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("after the reset the password alone signs in")
 	}
 }
@@ -765,7 +765,7 @@ func TestPasswordResetEndsLoginsWaitingForTheSecondStep(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactorSetup(rec, sfRequest(http.MethodPost, "/account/login/2fa/setup", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
-	if sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 || sfUser(t, manager, sfEmail).TOTPSecret != "" {
+	if sfCookie(rec, testSessionCookie) != nil || sfSessionCount(manager) != 0 || sfUser(t, manager, sfEmail).TOTPSecret != "" {
 		t.Fatalf("a setup started with the old password must not finish after the reset: %d", rec.Code)
 	}
 
@@ -785,7 +785,7 @@ func TestPasswordResetEndsLoginsWaitingForTheSecondStep(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
-	if sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+	if sfCookie(rec, testSessionCookie) != nil || sfSessionCount(manager) != 0 {
 		t.Fatalf("a login waiting for its code must end with the password change: %d", rec.Code)
 	}
 }
@@ -850,7 +850,7 @@ func TestWrongCodesAreCountedOnTheAccount(t *testing.T) {
 	pending := sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
 	rec := httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
-	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, sessionCookieName) != nil || sfSessionCount(manager) != 0 {
+	if rec.Code != http.StatusTooManyRequests || sfCookie(rec, testSessionCookie) != nil || sfSessionCount(manager) != 0 {
 		t.Fatalf("the account must be closed to codes, even the right one: %d", rec.Code)
 	}
 
@@ -887,7 +887,7 @@ func TestWrongCodesAreCountedOnTheAccount(t *testing.T) {
 	pending = sfCookie(sfPasswordStep(manager, sfEmail, ""), pendingLoginCookieName)
 	rec = httptest.NewRecorder()
 	manager.HandleAccountLoginSecondFactor(rec, sfRequest(http.MethodPost, "/account/login/2fa", url.Values{"code": {sfCode(t, secret, 0)}}, pending))
-	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, sessionCookieName)) {
+	if rec.Code != http.StatusFound || !sfSessionWorks(manager, sfCookie(rec, testSessionCookie)) {
 		t.Fatalf("after the block the right code must work: %d", rec.Code)
 	}
 	manager.mu.Lock()

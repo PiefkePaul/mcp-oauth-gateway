@@ -142,12 +142,12 @@ func (m *Manager) webAuthn() (*webauthn.WebAuthn, error) {
 	})
 }
 
-func sessionCeremonyKey(kind string, r *http.Request) string {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil || cookie.Value == "" {
+func (m *Manager) sessionCeremonyKey(kind string, r *http.Request) string {
+	token := m.sessionToken(r)
+	if token == "" {
 		return ""
 	}
-	return kind + ":s:" + cookie.Value
+	return kind + ":s:" + token
 }
 
 func pendingCeremonyKey(kind, pendingToken string) string {
@@ -639,7 +639,7 @@ func (m *Manager) HandleAccountPasskeyRegisterBegin(w http.ResponseWriter, r *ht
 		passkeyBeginError(w, http.StatusUnauthorized, "Die Sitzung ist abgelaufen. Bitte neu anmelden.")
 		return
 	}
-	options, err := m.beginPasskeyRegistrationLocked(user, sessionCeremonyKey(passkeyKindRegister, r), r.FormValue("passkey_name"), now)
+	options, err := m.beginPasskeyRegistrationLocked(user, m.sessionCeremonyKey(passkeyKindRegister, r), r.FormValue("passkey_name"), now)
 	if err != nil {
 		passkeyBeginError(w, http.StatusBadRequest, err.Error())
 		return
@@ -680,7 +680,7 @@ func (m *Manager) HandleAccountPasskeyRegisterFinish(w http.ResponseWriter, r *h
 		http.Redirect(w, r, "/account/2fa", http.StatusFound)
 		return
 	}
-	record, err := m.finishPasskeyRegistrationLocked(user, sessionCeremonyKey(passkeyKindRegister, r), r.FormValue("passkey_response"), now)
+	record, err := m.finishPasskeyRegistrationLocked(user, m.sessionCeremonyKey(passkeyKindRegister, r), r.FormValue("passkey_response"), now)
 	if err != nil {
 		m.mu.Unlock()
 		log.Printf("passkey registration failed email=%q client=%s err=%v", identity.Email, m.clientIP(r), err)
@@ -693,8 +693,7 @@ func (m *Manager) HandleAccountPasskeyRegisterFinish(w http.ResponseWriter, r *h
 	user.UpdatedAt = now.Unix()
 	if first {
 		keepSession := ""
-		if cookie, err := r.Cookie(sessionCookieName); err == nil {
-			keepSession = cookie.Value
+		if keepSession = m.sessionToken(r); keepSession != "" {
 			if session, ok := m.data.Sessions[keepSession]; ok {
 				session.SecondFactorAt = now.Unix()
 			}
@@ -744,7 +743,7 @@ func (m *Manager) HandleAccountPasskeyConfirmBegin(w http.ResponseWriter, r *htt
 		passkeyBeginError(w, http.StatusUnauthorized, "Die Sitzung ist abgelaufen. Bitte neu anmelden.")
 		return
 	}
-	options, err := m.beginPasskeyAssertionLocked(user, sessionCeremonyKey(passkeyKindLogin, r), now)
+	options, err := m.beginPasskeyAssertionLocked(user, m.sessionCeremonyKey(passkeyKindLogin, r), now)
 	if err != nil {
 		passkeyBeginError(w, http.StatusBadRequest, err.Error())
 		return
@@ -759,38 +758,12 @@ func (m *Manager) HandleAccountPasskeyConfirmFinish(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	throttleEmail := normalizeEmail(identity.Email)
-	clientIP := m.clientIP(r)
-	unlockLogin := m.loginLocks.lock(throttleEmail)
-	defer unlockLogin()
-	if blocked := m.loginBlockedFor(throttleEmail, clientIP); blocked > 0 {
-		m.renderAccountSecondFactor(w, r, identity, "", fmt.Sprintf("Zu viele Fehlversuche. Bitte in %d Minuten erneut versuchen.", int(blocked/time.Minute)+1), http.StatusTooManyRequests)
-		return
-	}
-	now := time.Now()
-	m.mu.Lock()
-	user, userOK := m.data.Users[identity.UserID]
-	if !userOK {
-		m.mu.Unlock()
-		http.Redirect(w, r, "/account/2fa", http.StatusFound)
-		return
-	}
-	if _, err := m.finishPasskeyAssertionLocked(user, sessionCeremonyKey(passkeyKindLogin, r), r.FormValue("passkey_response"), now); err != nil {
-		m.mu.Unlock()
-		m.recordLoginFailure(throttleEmail, clientIP)
-		log.Printf("passkey confirmation failed email=%q client=%s err=%v", throttleEmail, clientIP, err)
-		m.renderAccountSecondFactor(w, r, identity, "", "Der Passkey wurde nicht angenommen. Bitte erneut versuchen.", http.StatusOK)
-		return
-	}
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		if session, ok := m.data.Sessions[cookie.Value]; ok {
-			session.SecondFactorAt = now.Unix()
+	if status, message := m.confirmWithPasskey(r, identity); message != "" {
+		if status == http.StatusInternalServerError {
+			http.Error(w, message, status)
+			return
 		}
-	}
-	err := m.saveLocked()
-	m.mu.Unlock()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		m.renderAccountSecondFactor(w, r, identity, "", message, status)
 		return
 	}
 	next := sanitizeNext(r.FormValue("next"))
@@ -798,6 +771,40 @@ func (m *Manager) HandleAccountPasskeyConfirmFinish(w http.ResponseWriter, r *ht
 		next = "/account/2fa"
 	}
 	http.Redirect(w, r, next, http.StatusFound)
+}
+
+// confirmWithPasskey checks the passkey answer in the form field
+// passkey_response against the ceremony the session started and notes a
+// passed check on the session. It returns an empty message on success,
+// otherwise the status and the message to show.
+func (m *Manager) confirmWithPasskey(r *http.Request, identity *Identity) (int, string) {
+	throttleEmail := normalizeEmail(identity.Email)
+	clientIP := m.clientIP(r)
+	unlockLogin := m.loginLocks.lock(throttleEmail)
+	defer unlockLogin()
+	if blocked := m.loginBlockedFor(throttleEmail, clientIP); blocked > 0 {
+		return http.StatusTooManyRequests, fmt.Sprintf("Zu viele Fehlversuche. Bitte in %d Minuten erneut versuchen.", int(blocked/time.Minute)+1)
+	}
+	now := time.Now()
+	m.mu.Lock()
+	user, userOK := m.data.Users[identity.UserID]
+	if !userOK {
+		m.mu.Unlock()
+		return http.StatusOK, "Die Sitzung ist abgelaufen. Bitte neu anmelden."
+	}
+	if _, err := m.finishPasskeyAssertionLocked(user, m.sessionCeremonyKey(passkeyKindLogin, r), r.FormValue("passkey_response"), now); err != nil {
+		m.mu.Unlock()
+		m.recordLoginFailure(throttleEmail, clientIP)
+		log.Printf("passkey confirmation failed email=%q client=%s err=%v", throttleEmail, clientIP, err)
+		return http.StatusOK, "Der Passkey wurde nicht angenommen. Bitte erneut versuchen."
+	}
+	m.markSecondFactorLocked(r, now)
+	err := m.saveLocked()
+	m.mu.Unlock()
+	if err != nil {
+		return http.StatusInternalServerError, err.Error()
+	}
+	return 0, ""
 }
 
 // HandleAccountPasskeyDelete removes one passkey of the signed-in account.

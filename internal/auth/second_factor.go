@@ -348,12 +348,8 @@ func (m *Manager) deleteUserEnrollmentsLocked(userID string) {
 }
 
 // enrollmentKey names the session a factor setup belongs to.
-func enrollmentKey(r *http.Request) string {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		return ""
-	}
-	return cookie.Value
+func (m *Manager) enrollmentKey(r *http.Request) string {
+	return m.sessionToken(r)
 }
 
 // ResetUserSecondFactor removes a user's second factor and recovery codes
@@ -759,15 +755,25 @@ func groupSecret(secret string) string {
 // sessionSecondFactorFresh reports whether the request's session passed a
 // second-factor check recently enough for a sensitive action.
 func (m *Manager) sessionSecondFactorFreshLocked(r *http.Request, now time.Time) bool {
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		return false
-	}
-	session, ok := m.data.Sessions[cookie.Value]
+	return m.sessionSecondFactorWithinLocked(r, now, secondFactorFreshFor)
+}
+
+// sessionSecondFactorWithinLocked reports whether the request's session
+// passed a second-factor check no longer than maxAge ago.
+func (m *Manager) sessionSecondFactorWithinLocked(r *http.Request, now time.Time, maxAge time.Duration) bool {
+	session, ok := m.data.Sessions[m.sessionToken(r)]
 	if !ok || session.SecondFactorAt == 0 {
 		return false
 	}
-	return now.Sub(time.Unix(session.SecondFactorAt, 0)) <= secondFactorFreshFor
+	return now.Sub(time.Unix(session.SecondFactorAt, 0)) <= maxAge
+}
+
+// markSecondFactorLocked notes a passed second-factor check on the
+// request's session.
+func (m *Manager) markSecondFactorLocked(r *http.Request, now time.Time) {
+	if session, ok := m.data.Sessions[m.sessionToken(r)]; ok {
+		session.SecondFactorAt = now.Unix()
+	}
 }
 
 // secondFactorCodeNeeded reports whether a sensitive action by this session
@@ -793,6 +799,13 @@ func (m *Manager) confirmSecondFactor(r *http.Request, identity *Identity) error
 	if !m.secondFactorCodeNeeded(r, identity.UserID) {
 		return nil
 	}
+	return m.checkSecondFactorCode(r, identity)
+}
+
+// checkSecondFactorCode checks the code in the form field
+// second_factor_code against the account's second factor, whatever the age
+// of the session's last check, and notes a passed check on the session.
+func (m *Manager) checkSecondFactorCode(r *http.Request, identity *Identity) error {
 	throttleEmail := normalizeEmail(identity.Email)
 	clientIP := m.clientIP(r)
 	unlockLogin := m.loginLocks.lock(throttleEmail)
@@ -823,11 +836,7 @@ func (m *Manager) confirmSecondFactor(r *http.Request, identity *Identity) error
 		log.Printf("second factor confirmation failed email=%q client=%s", throttleEmail, clientIP)
 		return fmt.Errorf("Der Code stimmt nicht. Bitte den aktuellen Code aus der App eingeben.")
 	}
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		if session, ok := m.data.Sessions[cookie.Value]; ok {
-			session.SecondFactorAt = now.Unix()
-		}
-	}
+	m.markSecondFactorLocked(r, now)
 	err := m.saveLocked()
 	m.mu.Unlock()
 	return err
@@ -959,7 +968,7 @@ func (m *Manager) renderAccountSecondFactor(w http.ResponseWriter, r *http.Reque
 	now := time.Now()
 	m.mu.Lock()
 	m.cleanupPendingLocked(now)
-	key := enrollmentKey(r)
+	key := m.enrollmentKey(r)
 	enrollment, ok := m.enrollments[key]
 	if !ok || enrollment.UserID != identity.UserID {
 		enrollment = &pendingEnrollment{UserID: identity.UserID, Secret: newTOTPSecret(), ExpiresAt: now.Add(enrollmentTTL)}
@@ -1023,7 +1032,7 @@ func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *htt
 	m.mu.Lock()
 	m.cleanupPendingLocked(now)
 	user, userOK := m.data.Users[identity.UserID]
-	enrollment, enrolling := m.enrollments[enrollmentKey(r)]
+	enrollment, enrolling := m.enrollments[m.enrollmentKey(r)]
 	if !userOK || user.TOTPSecret != "" || !enrolling || enrollment.UserID != identity.UserID {
 		m.mu.Unlock()
 		http.Redirect(w, r, "/account/2fa", http.StatusFound)
@@ -1038,8 +1047,7 @@ func (m *Manager) HandleAccountSecondFactorConfirm(w http.ResponseWriter, r *htt
 	codes := m.enableSecondFactorLocked(user, enrollment.Secret, step, now)
 	m.deleteUserEnrollmentsLocked(identity.UserID)
 	keepSession := ""
-	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		keepSession = cookie.Value
+	if keepSession = m.sessionToken(r); keepSession != "" {
 		if session, ok := m.data.Sessions[keepSession]; ok {
 			session.SecondFactorAt = now.Unix()
 		}
