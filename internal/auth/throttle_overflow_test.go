@@ -114,3 +114,74 @@ func TestLimiterFullTableKeepsEverythingForKnownKeys(t *testing.T) {
 		t.Fatalf("a known key must not push others out: %d entries", len(limiter.entries))
 	}
 }
+
+// Keys with a short window share the table with login counters that run 15
+// minutes. A flood of short-lived keys must not clear login counters that
+// are older than the short window (review 2339).
+func TestLimiterShortWindowFloodKeepsLongWindowCounters(t *testing.T) {
+	limiter := newAttemptLimiter()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+
+	account := loginEmailKey("victim@example.com")
+	pair := loginPairKey("victim@example.com", "203.0.113.7")
+	for i := 0; i < loginEmailLimit-1; i++ {
+		limiter.record(account, loginEmailLimit, loginEmailWindow, loginEmailBlock)
+	}
+	for i := 0; i < loginPairLimit-1; i++ {
+		limiter.record(pair, loginPairLimit, loginPairWindow, loginPairBlock)
+	}
+	now = now.Add(registrationIPWindow + time.Second)
+	for i := 0; i < 3*attemptLimiterMaxEntries; i++ {
+		limiter.record(fmt.Sprintf("dcr-ip:198.51.%d.%d", i>>8, i&0xff), registrationIPLimit, registrationIPWindow, registrationIPWindow)
+	}
+	if !limiter.record(pair, loginPairLimit, loginPairWindow, loginPairBlock) {
+		t.Fatalf("a flood of short-lived keys cleared the pair counter")
+	}
+	if !limiter.record(account, loginEmailLimit, loginEmailWindow, loginEmailBlock) {
+		t.Fatalf("a flood of short-lived keys cleared the account counter")
+	}
+}
+
+// Expired entries go by their own window: a short-lived key is cleared after
+// its minute even when a login key asks for room.
+func TestLimiterExpiresEachEntryByItsOwnWindow(t *testing.T) {
+	limiter := newAttemptLimiter()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+
+	for i := 0; i < attemptLimiterMaxEntries; i++ {
+		limiter.record(fmt.Sprintf("dcr-ip:%d", i), registrationIPLimit, registrationIPWindow, registrationIPWindow)
+	}
+	now = now.Add(registrationIPWindow + time.Second)
+	limiter.record(loginIPKey("203.0.113.7"), loginIPLimit, loginIPWindow, loginIPBlock)
+	if len(limiter.entries) != 1 {
+		t.Fatalf("expired short-lived keys must all go, %d entries left", len(limiter.entries))
+	}
+}
+
+// How close a key is to its own limit decides, not the bare count: 4 of 5
+// stays, 20 of 50 goes first.
+func TestLimiterRanksByShareOfTheOwnLimit(t *testing.T) {
+	limiter := newAttemptLimiter()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+
+	pair := loginPairKey("victim@example.com", "203.0.113.7")
+	for i := 0; i < loginPairLimit-1; i++ {
+		limiter.record(pair, loginPairLimit, loginPairWindow, loginPairBlock)
+	}
+	for i := 0; i < attemptLimiterMaxEntries-1; i++ {
+		key := loginIPKey(fmt.Sprintf("198.51.%d.%d", i>>8, i&0xff))
+		for n := 0; n < 20; n++ {
+			limiter.record(key, loginIPLimit, loginIPWindow, loginIPBlock)
+		}
+	}
+	if len(limiter.entries) != attemptLimiterMaxEntries {
+		t.Fatalf("setup: the table must be full, has %d entries", len(limiter.entries))
+	}
+	limiter.record("newcomer", 5, time.Hour, time.Hour)
+	if limiter.entries[pair] == nil {
+		t.Fatalf("4 of 5 was dropped before 20 of 50")
+	}
+}

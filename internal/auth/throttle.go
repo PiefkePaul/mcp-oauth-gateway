@@ -39,6 +39,11 @@ type attemptEntry struct {
 	count        int
 	windowStart  time.Time
 	blockedUntil time.Time
+	// limit and window are the ones the key was last counted with. Keys of
+	// different kinds share the table, so making room judges every entry by
+	// its own values and not by those of the key that needs the room.
+	limit  int
+	window time.Duration
 }
 
 // attemptLimiter counts events per key in fixed windows and blocks a key for
@@ -76,7 +81,7 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 	defer l.mu.Unlock()
 
 	if l.entries[key] == nil && len(l.entries) >= attemptLimiterMaxEntries {
-		l.makeRoom(now, window)
+		l.makeRoom(now)
 	}
 
 	entry := l.entries[key]
@@ -84,6 +89,7 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 		entry = &attemptEntry{windowStart: now}
 		l.entries[key] = entry
 	}
+	entry.limit, entry.window = limit, window
 	entry.count++
 	if entry.count >= limit {
 		entry.blockedUntil = now.Add(block)
@@ -95,15 +101,15 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 }
 
 // makeRoom runs when the table is full and a new key arrives. It first drops
-// what has expired. If that is not enough it drops a tenth of the table,
-// weakest entries first: keys that are not blocked, with the fewest events,
-// oldest first. A flood of made-up keys therefore pushes out its own entries
-// and not the counter or the block of an account under attack. Blocked keys
-// go last, the ones that end soonest first, and only if everything else is
-// gone.
-func (l *attemptLimiter) makeRoom(now time.Time, window time.Duration) {
+// what has expired, each entry by its own window. If that is not enough it
+// drops a tenth of the table, weakest entries first: keys that are not
+// blocked, the ones furthest from their own limit first, oldest first. A
+// flood of made-up keys therefore pushes out its own entries and not the
+// counter or the block of an account under attack. Blocked keys go last, the
+// ones that end soonest first, and only if everything else is gone.
+func (l *attemptLimiter) makeRoom(now time.Time) {
 	for candidate, entry := range l.entries {
-		if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > window {
+		if now.After(entry.blockedUntil) && now.Sub(entry.windowStart) > entry.window {
 			delete(l.entries, candidate)
 		}
 	}
@@ -128,8 +134,9 @@ func (l *attemptLimiter) makeRoom(now time.Time, window time.Duration) {
 		if aBlocked {
 			return a.blockedUntil.Before(b.blockedUntil)
 		}
-		if a.count != b.count {
-			return a.count < b.count
+		// count/limit compared without division: 4 of 5 outranks 20 of 50.
+		if aShare, bShare := a.count*b.limit, b.count*a.limit; aShare != bShare {
+			return aShare < bShare
 		}
 		return a.windowStart.Before(b.windowStart)
 	})
