@@ -148,3 +148,36 @@ func TestSecondFactorFlowThroughTheGateway(t *testing.T) {
 		t.Fatalf("after the reset the password alone signs in: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }
+
+func TestPasskeyRoutesAreWired(t *testing.T) {
+	server := newTestServer(t)
+	rec := browserRequest(server, http.MethodGet, "/account/passkey.js", nil, nil)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/javascript") {
+		t.Fatalf("script: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	for _, path := range []string{
+		"/account/login/2fa/passkey/begin",
+		"/account/login/2fa/setup/passkey/begin",
+		"/account/2fa/passkey/register/begin",
+		"/account/2fa/passkey/confirm/begin",
+	} {
+		// Signed out and without a CSRF cookie the answer is a refusal as
+		// JSON, not the catalog or a 404.
+		rec := browserRequest(server, http.MethodPost, path, nil, url.Values{})
+		if rec.Code != http.StatusBadRequest || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: %d %q", path, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+	for _, path := range []string{
+		"/account/login/2fa/passkey/finish",
+		"/account/login/2fa/setup/passkey/finish",
+		"/account/2fa/passkey/register/finish",
+		"/account/2fa/passkey/confirm/finish",
+		"/account/2fa/passkey/delete",
+	} {
+		rec := browserRequest(server, http.MethodPost, path, nil, url.Values{})
+		if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/account/login") {
+			t.Fatalf("%s signed out: %d %q", path, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+}

@@ -125,6 +125,8 @@ type Manager struct {
 	// only: a restart makes the user start the login or the setup again.
 	pendingLogins map[string]*pendingLogin
 	enrollments   map[string]*pendingEnrollment
+	// ceremonies are running passkey ceremonies, also only in memory.
+	ceremonies map[string]*passkeyCeremony
 }
 
 // AccountConnection is one service with upstream OAuth on the account page:
@@ -249,6 +251,17 @@ type userRecord struct {
 	SecondFactorFailures     int   `json:"second_factor_failures,omitempty"`
 	SecondFactorWindowStart  int64 `json:"second_factor_window_start,omitempty"`
 	SecondFactorBlockedUntil int64 `json:"second_factor_blocked_until,omitempty"`
+	// Passkeys are the user's WebAuthn credentials, a second factor next
+	// to or instead of the authenticator app. WebAuthnHandle is the random
+	// user handle the authenticators know the account by.
+	Passkeys       []*passkeyRecord `json:"passkeys,omitempty"`
+	WebAuthnHandle string           `json:"webauthn_handle,omitempty"`
+}
+
+// hasSecondFactor reports whether the account has any second factor: an
+// authenticator app or at least one passkey.
+func (u *userRecord) hasSecondFactor() bool {
+	return u.TOTPSecret != "" || len(u.Passkeys) > 0
 }
 
 type groupRecord struct {
@@ -1031,6 +1044,9 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 		// Called without the lock: the lister reads tokens through the manager.
 		connections = lister(identity)
 	}
+	factor := m.secondFactorStatus(identity.UserID)
+	needed := m.secondFactorCodeNeeded(r, identity.UserID)
+	needPasskey := needed && len(factor.Passkeys) > 0 && m.passkeysAvailable()
 	renderHTML(w, accountTemplate, map[string]any{
 		"Connections":    connections,
 		"CSRFToken":      m.ensureCSRFCookie(w, r),
@@ -1041,8 +1057,12 @@ func (m *Manager) renderAccount(w http.ResponseWriter, r *http.Request, identity
 		"PersonalTokens": m.ListUserPersonalAccessTokens(identity.UserID),
 		"TokenRoutes":    m.accountResourceOptions(identity),
 		"UnboundRefused": m.cfg.RequireBoundPersonalTokens,
-		"SecondFactor":   m.secondFactorStatus(identity.UserID),
-		"NeedCode":       m.secondFactorCodeNeeded(r, identity.UserID),
+		"SecondFactor":   factor,
+		"NeedCode":       needed,
+		"CodeLabel":      secondFactorCodeLabel(factor),
+		"NeedPasskey":    needPasskey,
+		"PasskeyNext":    "/account",
+		"PasskeyScript":  needPasskey,
 		"Notice":         notice,
 		"Error":          errText,
 		"NewBearerToken": token,
@@ -2509,6 +2529,7 @@ func (m *Manager) deleteUserSessionsLocked(userID, keepSession string) {
 		}
 	}
 	m.deleteUserEnrollmentsLocked(userID)
+	m.deleteUserCeremoniesLocked(userID)
 }
 
 func (m *Manager) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
@@ -2583,10 +2604,10 @@ func (m *Manager) identityFromSession(r *http.Request) (*Identity, error) {
 	// the account has a factor, and an account that must have a factor
 	// and has none gets no session at all. Both cases lead back to the
 	// login, which asks for the code or starts the setup.
-	if user.TOTPSecret != "" && session.SecondFactorAt == 0 {
+	if user.hasSecondFactor() && session.SecondFactorAt == 0 {
 		return nil, ErrNotAuthenticated
 	}
-	if user.TOTPSecret == "" && m.secondFactorRequiredLocked(user) {
+	if !user.hasSecondFactor() && m.secondFactorRequiredLocked(user) {
 		return nil, ErrNotAuthenticated
 	}
 	identity := m.identityForUserLocked(user)
@@ -3194,7 +3215,13 @@ func renderHTMLStatus(w http.ResponseWriter, status int, tmpl string, data map[s
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; img-src 'self' data:; frame-ancestors 'none'")
+	policy := "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; base-uri 'none'; img-src 'self' data:; frame-ancestors 'none'"
+	if enabled, _ := data["PasskeyScript"].(bool); enabled {
+		// Passkey pages load one script file from the gateway and talk to
+		// the gateway from it. Inline scripts stay forbidden.
+		policy += "; script-src 'self'; connect-src 'self'"
+	}
+	w.Header().Set("Content-Security-Policy", policy)
 	w.WriteHeader(status)
 	_ = t.Execute(w, data)
 }
@@ -3254,6 +3281,7 @@ const layoutTemplate = `
       </div>
     </div>
   </div>
+{{if .PasskeyScript}}<script src="/account/passkey.js" defer></script>{{end}}
 </body>
 </html>
 `
@@ -3323,11 +3351,12 @@ const accountTemplate = `
 <div>
   <div class="fieldset-title" style="margin-top:0;">Zweiter Faktor</div>
   <p class="hint">
-    {{if .SecondFactor.Enabled}}<span class="pill pill-success">aktiv</span> Authenticator-App, {{.SecondFactor.RecoveryCodesLeft}} Wiederherstellungscodes &uuml;brig.
+    {{if .SecondFactor.Any}}<span class="pill pill-success">aktiv</span> {{if .SecondFactor.Enabled}}Authenticator-App{{end}}{{if and .SecondFactor.Enabled .SecondFactor.Passkeys}} und {{end}}{{if .SecondFactor.Passkeys}}{{len .SecondFactor.Passkeys}} Passkey(s){{end}}, {{.SecondFactor.RecoveryCodesLeft}} Wiederherstellungscodes &uuml;brig.
     {{else}}<span class="pill pill-warning">nicht eingerichtet</span> Die Anmeldung braucht nur das Passwort.{{end}}
-    <a href="/account/2fa">{{if .SecondFactor.Enabled}}Verwalten{{else}}Jetzt einrichten{{end}}</a>
+    <a href="/account/2fa">{{if .SecondFactor.Any}}Verwalten{{else}}Jetzt einrichten{{end}}</a>
   </p>
 </div>
+` + passkeyConfirmBlock + `
 <div class="cluster">
   <a class="btn btn-ghost btn-sm" href="/">Katalog</a>
   {{if .IsAdmin}}<a class="btn btn-sm" href="/admin">Admin-Dashboard &ouml;ffnen</a>{{end}}
@@ -3429,8 +3458,8 @@ const accountTemplate = `
   </div>
   {{if .NeedCode}}
   <div class="field full" style="margin-top:0;">
-    <label for="token_second_factor_code">Code aus der Authenticator-App</label>
-    <input id="token_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    <label for="token_second_factor_code">{{.CodeLabel}}</label>
+    <input id="token_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     <p class="hint">Die letzte Best&auml;tigung mit dem zweiten Faktor liegt mehr als 10 Minuten zur&uuml;ck.</p>
   </div>
   {{end}}
@@ -3498,8 +3527,8 @@ const accountTemplate = `
     </div>
     {{if .NeedCode}}
     <div class="field">
-      <label for="password_second_factor_code">Code aus der Authenticator-App</label>
-      <input id="password_second_factor_code" name="second_factor_code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+      <label for="password_second_factor_code">{{.CodeLabel}}</label>
+      <input id="password_second_factor_code" name="second_factor_code" type="text" autocomplete="one-time-code"{{if not .NeedPasskey}} required{{end}}>
     </div>
     {{end}}
     <label class="checkbox-row"><input type="checkbox" name="revoke_personal_tokens" value="1" checked><span>Auch alle Bearer Tokens widerrufen (empfohlen, wenn das alte Passwort bekannt geworden sein k&ouml;nnte)</span></label>
