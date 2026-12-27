@@ -185,3 +185,24 @@ func TestLimiterRanksByShareOfTheOwnLimit(t *testing.T) {
 		t.Fatalf("4 of 5 was dropped before 20 of 50")
 	}
 }
+
+// When expired entries already make room, nothing that still counts is
+// dropped: one expired entry must not cost 1999 running blocks.
+func TestLimiterKeepsLiveEntriesWhenExpiredOnesMakeRoom(t *testing.T) {
+	limiter := newAttemptLimiter()
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+
+	limiter.record("short-lived", 5, time.Minute, time.Minute)
+	now = now.Add(2 * time.Minute)
+	for i := 0; i < attemptLimiterMaxEntries-1; i++ {
+		limiter.record(fmt.Sprintf("b-%d", i), 1, time.Hour, time.Hour)
+	}
+	limiter.record("newcomer", 5, time.Hour, time.Hour)
+	if len(limiter.entries) != attemptLimiterMaxEntries {
+		t.Fatalf("only the expired entry may go, %d entries left", len(limiter.entries))
+	}
+	if limiter.entries["short-lived"] != nil || limiter.entries["newcomer"] == nil {
+		t.Fatalf("the expired entry must make room for the new key")
+	}
+}

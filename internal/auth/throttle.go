@@ -101,7 +101,7 @@ func (l *attemptLimiter) record(key string, limit int, window, block time.Durati
 }
 
 // makeRoom runs when the table is full and a new key arrives. It first drops
-// what has expired, each entry by its own window. If that is not enough it
+// what has expired, each entry by its own window. If that frees nothing it
 // drops a tenth of the table, weakest entries first: keys that are not
 // blocked, the ones furthest from their own limit first, oldest first. A
 // flood of made-up keys therefore pushes out its own entries and not the
@@ -113,10 +113,11 @@ func (l *attemptLimiter) makeRoom(now time.Time) {
 			delete(l.entries, candidate)
 		}
 	}
-	remove := len(l.entries) - attemptLimiterMaxEntries + attemptLimiterMaxEntries/10
-	if remove <= 0 {
+	// Expired entries made room: nothing that still counts has to go.
+	if len(l.entries) < attemptLimiterMaxEntries {
 		return
 	}
+	remove := attemptLimiterMaxEntries / 10
 	type candidate struct {
 		key   string
 		entry *attemptEntry
