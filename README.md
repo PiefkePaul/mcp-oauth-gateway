@@ -44,6 +44,7 @@ Wichtig:
 - Routen im laufenden Betrieb erstellen, bearbeiten und loeschen
 - Benutzer, Gruppen, Gruppenmitgliedschaften und Admin-Rollen im Dashboard verwalten
 - Eigene Account-Seite mit Passwortwechsel und Logout
+- Zweiter Faktor per Authenticator-App (TOTP) mit Wiederherstellungscodes, optional Pflicht fuer Admins oder alle
 - Pro Route Zugriffsregeln setzen: public, restricted oder admin-only
 - Private Routen aus dem oeffentlichen Katalog ausblenden
 - Routenliste als JSON fuer angemeldete Clients unter `/account/routes` (auch private Routen, die der Aufrufer nutzen darf)
@@ -77,6 +78,7 @@ Wichtig:
 - `MCP_GATEWAY_ALLOW_UNBOUND_TOKENS` (Standard `false`)
 - `MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS` (Standard `true`, als Uebergang)
 - `MCP_GATEWAY_LAZY_CLIENT_REGISTRATION` (`off`, `allowlist` oder `open`, Standard `allowlist`)
+- `MCP_GATEWAY_REQUIRE_2FA` (`off`, `admins` oder `all`, Standard `off`; siehe "Zweiter Faktor")
 - `MCP_GATEWAY_ACCESS_LOG` (Query-Werte werden bis auf wenige unkritische Parameter als `REDACTED` geloggt)
 - `MCP_GATEWAY_DOCKER_MANAGEMENT_ENABLED`
 - `MCP_GATEWAY_DOCKER_HOST`
@@ -124,6 +126,30 @@ Ein OAuth-Token gilt nur fuer den einen MCP-Server, fuer den es ausgestellt wurd
 Persoenliche Bearer-Tokens aus dem Konto-Portal gelten nur auf den Routen, die beim Erstellen angekreuzt wurden (mindestens eine, eine Option "alle" gibt es nicht). Tokens aus der Zeit davor haben keine Routenliste und gelten weiter auf allen Routen des Nutzers, solange `MCP_GATEWAY_ALLOW_UNBOUND_PERSONAL_TOKENS=true` ist; die Kontoseite markiert sie als "alle Routen (alter Token)". Empfohlener Ablauf: alte Tokens durch neue mit Routenauswahl ersetzen, dann den Schalter auf `false` setzen. Danach werden Tokens ohne Routenliste abgelehnt.
 
 Ein Passwortwechsel und ein Passwort-Reset durch einen Admin beenden alle Browser-Sitzungen und alle OAuth-Logins des Nutzers. Persoenliche Bearer-Tokens werden mit widerrufen, wenn das vorbelegte Ankreuzfeld gesetzt bleibt.
+
+### Zweiter Faktor (Authenticator-App)
+
+Jedes Konto kann unter `/account/2fa` einen zweiten Faktor einrichten: einen zeitbasierten Code aus einer Authenticator-App (TOTP nach RFC 6238, 6 Stellen, 30 Sekunden, SHA-1). Die Seite zeigt einen QR-Code und den Schluessel zum Abtippen; aktiv wird der Faktor erst, wenn ein Code aus der App und das Passwort stimmen. Danach gibt es zehn Wiederherstellungscodes, die nur einmal angezeigt und nur als Hash gespeichert werden. Jeder ersetzt einmal den Code aus der App.
+
+Die Anmeldung im Browser hat dann zwei Schritte. Nach dem Passwort gibt es noch keine Sitzung, sondern einen Zwischenstand, der 5 Minuten gilt und nach 5 falschen Codes endet. Erst der Code macht daraus eine Sitzung; eine laufende Autorisierung (`next`) geht danach weiter. Ein Code gilt einmal, die Uhr darf um einen Schritt (30 Sekunden) abweichen. Falsche Codes zaehlen in dieselbe Login-Bremse wie falsche Passwoerter, und ein richtiges Passwort setzt den Zaehler nicht zurueck, solange der zweite Schritt fehlt. Zusaetzlich zaehlt das Gateway falsche Codes am Konto selbst, im Auth-Store: nach 10 falschen Codes in 15 Minuten nimmt das Konto 15 Minuten lang keinen Code an, auch keinen richtigen, egal von welcher Adresse. Dieser Zaehler uebersteht einen Neustart. Aussperren kann damit nur, wer das Passwort oder eine Sitzung des Kontos hat. Fuer die Login-Bremse zaehlt bei IPv6 das /64-Netz, nicht die einzelne Adresse.
+
+`MCP_GATEWAY_REQUIRE_2FA` legt fest, wer einen zweiten Faktor haben muss:
+
+- `off` (Standard): niemand, einrichten darf ihn jeder.
+- `admins`: alle Admin-Konten.
+- `all`: alle Konten.
+
+Ein Konto, das einen Faktor haben muss und keinen hat, richtet ihn bei der naechsten Anmeldung ein, bevor es eine Sitzung bekommt. Bestehende Sitzungen solcher Konten gelten ab dem Umschalten nicht mehr. Ein unbekannter Wert verhindert den Start. Empfohlene Reihenfolge: mit `off` ausrollen, alle Admins richten ihren Faktor ein, dann auf `admins` stellen. Wer die Reihenfolge umdreht, laesst den Faktor von demjenigen einrichten, der sich als Erster mit dem Passwort anmeldet.
+
+Passwort aendern, Bearer Token erstellen, neue Wiederherstellungscodes und das Entfernen des Faktors verlangen bei Konten mit Faktor eine frische Bestaetigung: Liegt die letzte Pruefung des zweiten Faktors in dieser Sitzung mehr als 10 Minuten zurueck, fragt das Formular nach einem Code.
+
+Der zweite Faktor schuetzt die Anmeldung im Browser. Bereits ausgestellte OAuth-Tokens und persoenliche Bearer-Tokens fragen nicht nach einem Code; sie entstehen nur aus einer Sitzung, die den zweiten Schritt hinter sich hat. Der Schluessel der App liegt im verschluesselten Auth-Store, nicht als Hash, weil das Gateway ihn zum Pruefen braucht.
+
+Geraet weg:
+
+1. Wiederherstellungscode im zweiten Schritt eingeben, danach unter `/account/2fa` den Faktor entfernen und neu einrichten. So zieht man auch auf ein neues Handy um.
+2. Ohne Codes: ein Admin setzt den Faktor im Dashboard unter "Nutzer", "Passwort und Konto" zurueck. Das meldet den Nutzer ab; ist der Faktor Pflicht, richtet er bei der naechsten Anmeldung einen neuen ein.
+3. Notfall, wenn kein Admin mehr hineinkommt: im Stack `MCP_GATEWAY_BOOTSTRAP_EMAIL` auf eine neue Adresse und `MCP_GATEWAY_BOOTSTRAP_PASSWORD` setzen und den Container neu starten. Das Gateway legt beim Start ein neues Admin-Konto an; damit laesst sich der Faktor des alten Kontos zuruecksetzen. Ist der Faktor fuer Admins Pflicht, richtet das neue Konto bei der ersten Anmeldung selbst einen ein. Wer die Stack-Datei aendern kann, kommt also am zweiten Faktor vorbei; der Zugriff auf Portainer und die NAS ist entsprechend zu schuetzen.
 
 ### Clients ohne Registrierung
 

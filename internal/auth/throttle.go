@@ -143,6 +143,29 @@ func (m *Manager) trustedProxy(addr netip.Addr) bool {
 // ClientIPHeader set (e.g. CF-Connecting-IP) that header wins; otherwise
 // the right-most X-Forwarded-For entry that is not itself a trusted proxy.
 func (m *Manager) clientIP(r *http.Request) string {
+	return throttleAddress(m.requestIP(r))
+}
+
+// throttleAddress shortens an IPv6 address to its /64. One customer line
+// normally owns a whole /64, so counting full addresses would hand every
+// client 2^64 fresh identities.
+func throttleAddress(raw string) string {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return prefix.String()
+}
+
+func (m *Manager) requestIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
 		host = strings.TrimSpace(r.RemoteAddr)
