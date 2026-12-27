@@ -660,7 +660,7 @@ Bewusst nicht enthalten:
 
 - GitHub OAuth als Login-Provider. Der Gateway nutzt aktuell lokale Nutzerkonten; externe Identity Provider sind fuer eine spaetere Phase vorgesehen.
 - Token Introspection, JWT Access Tokens, DPoP, PAR oder mTLS.
-- Vollstaendige OpenID-Connect-Identitaetsfunktionen. `/.well-known/openid-configuration` ist nur als Kompatibilitaetsalias fuer Clients vorhanden.
+- Vollstaendige OpenID-Connect-Identitaetsfunktionen. `/.well-known/openid-configuration` ist nur als Kompatibilitaetsalias fuer Clients vorhanden. Der Pfad soll entfallen, sobald klar ist, dass ihn kein Client braucht. Bis dahin schreibt der Gateway je Client-Kennung (User-Agent) einmal pro Laufzeit eine Logzeile `gateway openid-configuration requested path=... user_agent="..."`, hoechstens 32 verschiedene. Ist die Liste voll, steht das einmal im Log (`further ones are not logged`); ab dann beweist eine fehlende Zeile nichts mehr, bis der Gateway neu startet.
 
 ## Oeffentliches Dashboard und Docs
 

@@ -33,6 +33,7 @@ type Server struct {
 	runtime        map[string]routeRuntime
 	mcpSessions    *mcpSessionPool
 	health         *healthStore
+	openIDUsage    openIDUsage
 
 	// routeSecrets is the file an external agent writes the routes'
 	// upstream bearers to; nil when none is configured.
@@ -214,6 +215,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleGatewayProtectedResourceMetadata(w, r)
 		return
 	case "/.well-known/openid-configuration":
+		s.openIDUsage.record(r)
 		s.authManager.HandleOpenIDConfiguration(w, r)
 		return
 	case "/register":
@@ -402,6 +404,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(r.URL.Path, "/.well-known/openid-configuration/") {
+		s.openIDUsage.record(r)
 		s.authManager.HandleOpenIDConfiguration(w, r)
 		return
 	}
