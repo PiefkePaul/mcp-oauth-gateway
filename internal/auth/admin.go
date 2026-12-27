@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -990,4 +991,98 @@ func stringsContainsAt(value string) bool {
 		}
 	}
 	return false
+}
+
+// OAuthClient is what the admin area shows about a registered OAuth client.
+type OAuthClient struct {
+	ID           string
+	Name         string
+	RedirectURIs []string
+	CreatedAt    time.Time
+	// UserCount and TokenCount cover the logins that are still alive:
+	// unexpired access tokens and refresh tokens that were not exchanged yet.
+	UserCount  int
+	TokenCount int
+	// RedirectAllowed is false when a redirect URI no longer meets the
+	// redirect rules; such a client is refused at /authorize and /token.
+	RedirectAllowed bool
+}
+
+// ListOAuthClients returns the registered OAuth clients, the refused ones
+// first, then the newest first.
+func (m *Manager) ListOAuthClients() []OAuthClient {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupLocked(now)
+
+	tokens := make(map[string]int, len(m.data.Clients))
+	users := make(map[string]map[string]struct{}, len(m.data.Clients))
+	count := func(clientID, userID string) {
+		tokens[clientID]++
+		if users[clientID] == nil {
+			users[clientID] = make(map[string]struct{})
+		}
+		users[clientID][userID] = struct{}{}
+	}
+	// Expired tokens and refresh tokens that were already exchanged are kept
+	// for a while (reuse detection) but are no live login.
+	nowUnix := now.Unix()
+	for _, record := range m.data.AccessTokens {
+		if record.ExpiresAt > nowUnix {
+			count(record.ClientID, record.UserID)
+		}
+	}
+	for _, record := range m.data.RefreshTokens {
+		if record.RotatedAt == 0 && record.ExpiresAt > nowUnix {
+			count(record.ClientID, record.UserID)
+		}
+	}
+
+	clients := make([]OAuthClient, 0, len(m.data.Clients))
+	for _, client := range m.data.Clients {
+		clients = append(clients, OAuthClient{
+			ID:              client.ID,
+			Name:            client.Name,
+			RedirectURIs:    slices.Clone(client.RedirectURIs),
+			CreatedAt:       time.Unix(client.CreatedAt, 0),
+			UserCount:       len(users[client.ID]),
+			TokenCount:      tokens[client.ID],
+			RedirectAllowed: m.clientRedirectURIsAllowed(client),
+		})
+	}
+	slices.SortFunc(clients, func(a, b OAuthClient) int {
+		if a.RedirectAllowed != b.RedirectAllowed {
+			if a.RedirectAllowed {
+				return 1
+			}
+			return -1
+		}
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return clients
+}
+
+// DeleteOAuthClient removes a registered client and ends every login made
+// through it. The client has to register again before it can be used.
+func (m *Manager) DeleteOAuthClient(clientID string) error {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return fmt.Errorf("client_id is required")
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cleanupLocked(now)
+
+	if _, ok := m.data.Clients[clientID]; !ok {
+		return fmt.Errorf("client not found")
+	}
+	m.deleteClientLocked(clientID)
+	log.Printf("oauth client deleted by admin client_id=%s", clientID)
+	return m.saveAndNotifyLocked()
 }

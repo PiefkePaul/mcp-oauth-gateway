@@ -322,6 +322,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/admin/groups/delete":
 		s.handleAdminGroupDelete(w, r)
 		return
+	case "/admin/clients/delete":
+		s.handleAdminClientDelete(w, r)
+		return
 	}
 
 	if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server/") {
