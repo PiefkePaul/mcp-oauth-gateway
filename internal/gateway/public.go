@@ -164,7 +164,7 @@ func publicRouteFromConfig(s *Server, route config.Route) publicRouteView {
 func renderPublicHTML(w http.ResponseWriter, status int, tmpl string, data any) {
 	t := template.Must(template.New("public").Parse(publicLayoutTemplate + tmpl))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", webui.HTMLCacheControlPublic)
+	w.Header().Set("Cache-Control", webui.HTMLCacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")

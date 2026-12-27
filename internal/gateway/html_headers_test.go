@@ -13,8 +13,11 @@ import (
 func TestHTMLPagesForbidProxyTransforms(t *testing.T) {
 	public := httptest.NewRecorder()
 	renderPublicHTML(public, http.StatusOK, `{{define "body"}}<p>hallo</p>{{end}}`, map[string]any{})
-	if got := public.Header().Get("Cache-Control"); !hasCacheDirective(got, "no-transform") {
-		t.Errorf("public page: Cache-Control = %q, want no-transform", got)
+	// Pages for signed-in users (/account/connections) and the dashboard
+	// for a signed-in user go through this renderer too, so it must keep
+	// no-store.
+	if got := public.Header().Get("Cache-Control"); !hasCacheDirective(got, "no-transform") || !hasCacheDirective(got, "no-store") {
+		t.Errorf("public page: Cache-Control = %q, want no-store and no-transform", got)
 	}
 
 	admin := httptest.NewRecorder()
@@ -35,4 +38,20 @@ func hasCacheDirective(header, directive string) bool {
 		}
 	}
 	return false
+}
+
+// The connections page shows account data and a CSRF token and is rendered
+// through the public renderer: it must stay out of every cache.
+func TestConnectionsPageIsNotStoredOrTransformed(t *testing.T) {
+	server, upstream := newOAuthTestServer(t)
+	_, cookies := connectTestUser(t, server, upstream, "user@example.com")
+
+	rec := browserRequest(server, http.MethodGet, upstreamOAuthConnectionsPath, cookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("connections page: %d", rec.Code)
+	}
+	got := rec.Header().Get("Cache-Control")
+	if !hasCacheDirective(got, "no-store") || !hasCacheDirective(got, "no-transform") {
+		t.Fatalf("connections page: Cache-Control = %q, want no-store and no-transform", got)
+	}
 }

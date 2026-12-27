@@ -3190,7 +3190,7 @@ func renderHTML(w http.ResponseWriter, tmpl string, data map[string]any) {
 func renderHTMLStatus(w http.ResponseWriter, status int, tmpl string, data map[string]any) {
 	t := template.Must(template.New("page").Parse(layoutTemplate + tmpl))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", webui.HTMLCacheControlPrivate)
+	w.Header().Set("Cache-Control", webui.HTMLCacheControl)
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -3202,7 +3202,7 @@ func renderHTMLStatus(w http.ResponseWriter, status int, tmpl string, data map[s
 func renderRedirectHTML(w http.ResponseWriter, title, targetURL string) {
 	t := template.Must(template.New("redirect").Parse(redirectTemplate))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", webui.HTMLCacheControlPrivate)
+	w.Header().Set("Cache-Control", webui.HTMLCacheControl)
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
